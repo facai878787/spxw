@@ -165,6 +165,9 @@ def video_detail(vid, cookies):
     return j
 
 # vidfresh2
+
+
+# vidfresh3
 def pick_stories(cookies):
     fresh = int(CFG.get('fresh_hours', 6))
     used = set(load_json(STATE_PATH, {}).get('done', {}).keys())
@@ -224,8 +227,8 @@ def pick_stories(cookies):
 
     picked = set()
     detail = collect(fresh, CFG['max_stories'], picked)
-    if len(detail) < 2:
-        log('   ' + str(fresh) + '小时内只有 ' + str(len(detail)) + ' 条新的, 放宽到24小时内再凑')
+    if len(detail) < CFG['max_stories']:
+        log('   ' + str(fresh) + '小时内只有 ' + str(len(detail)) + ' 条, 从24小时内补 ' + str(CFG['max_stories'] - len(detail)) + ' 条凑时长')
         detail += collect(24, CFG['max_stories'] - len(detail), picked)
     return detail
 
@@ -233,6 +236,8 @@ def pick_stories(cookies):
 
 
 # vidlim2
+
+
 def download_clip(r, day_dir, cookies):
     dest = str(day_dir / ('clip_' + r['id'] + '.%(ext)s'))
     url = 'https://www.youtube.com/watch?v=' + r['id']
@@ -420,11 +425,14 @@ def ai_call(prompt):
     raise RuntimeError('所有模型都失败, 最后一个错误: ' + last_err)
 
 # vidtrans1# vidstyle1
+
+
+# vidstyle2
 def build_script_txt(stories):
     lines = ['你是国际新闻视频解说员。用大白话讲, 像跟朋友聊天一样, 普通人一听就懂。每条素材附有一段视频原文(英文自动字幕, 可能有识别错误)。']
-    lo = len(stories) * 90
-    hi = len(stories) * 110
-    lines.append('要求: 总共' + str(lo) + '到' + str(hi) + '字(共' + str(len(stories)) + '条新闻, 每条约100字); 开场白一句话点明这是今日国际新闻简报;')
+    lo = len(stories) * 120
+    hi = len(stories) * 140
+    lines.append('要求: 总共' + str(lo) + '到' + str(hi) + '字(共' + str(len(stories)) + '条新闻, 每条约130字); 开场白一句话点明这是今日国际新闻简报;')
     lines.append('每条新闻: 先用1到2句中文把原文意思翻译讲准(谁、发生了什么、关键数字);')
     lines.append('再说大白话口语解读背景或影响(说人话, 普通人一听就懂); 原文太短或看不懂就按标题简介写, 不要编造;')
     lines.append('条与条之间自然过渡; 结尾一句话引导关注(明天继续带你看)。')
@@ -632,6 +640,7 @@ def ff_frame_at(ff, src, at, dest, day_dir):
     return dest.exists() and dest.stat().st_size > 0
 
 
+# vidsub3
 def ff_subs_visible(ff, base, out, at, day_dir):
     f1 = day_dir / 'chk_base.png'
     f2 = day_dir / 'chk_out.png'
@@ -647,8 +656,14 @@ def ff_subs_visible(ff, base, out, at, day_dir):
         w = min(im1.size[0], im2.size[0])
         h = min(im1.size[1], im2.size[1])
         box = (0, int(h * 0.72), w, h)
-        d1 = list(im1.crop(box).getdata())
-        d2 = list(im2.crop(box).getdata())
+        c1 = im1.crop(box)
+        c2 = im2.crop(box)
+        try:
+            d1 = list(c1.get_flattened_data())
+            d2 = list(c2.get_flattened_data())
+        except Exception:
+            d1 = list(c1.getdata())
+            d2 = list(c2.getdata())
         if d1 and len(d1) == len(d2):
             n = 0
             for a, b in zip(d1, d2):
