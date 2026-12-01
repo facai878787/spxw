@@ -229,34 +229,53 @@ def pick_stories(cookies):
         detail += collect(24, CFG['max_stories'] - len(detail), picked)
     return detail
 
-
+# vidlim1
 def download_clip(r, day_dir, cookies):
     dest = str(day_dir / ('clip_' + r['id'] + '.%(ext)s'))
     url = 'https://www.youtube.com/watch?v=' + r['id']
     fmt = ['-f', 'bv*[height<=720]+ba/b[height<=720]/b']
     subs = ['--write-auto-subs', '--sub-langs', 'en.*', '--sub-format', 'srt/vtt/best']
+    common = ['--retries', '3', '--fragment-retries', '3']
     sec = fmt + subs + ['--download-sections', '*0-' + str(CFG['clip_seconds']),
-                 '--force-keyframes-at-cuts']
+                        '--force-keyframes-at-cuts']
     full = fmt + subs + ['--max-filesize', '400M']
-    ladder = [(False, sec), (False, full), (True, sec), (True, full)]
+    nosec = fmt + ['--download-sections', '*0-' + str(CFG['clip_seconds']),
+                   '--force-keyframes-at-cuts']
+    ladder = [(False, sec), (True, sec), (False, full), (True, full),
+              (False, nosec), (True, nosec)]
     last = ''
     lock = False
-    for ck, t in ladder:
-        rc, out = sh(ytdlp_cmd(ck or cookies) + ['--merge-output-format', 'mp4',
-                                                 '--no-playlist', '-o', dest] + t + [url], 420)
+    i = 0
+    while i < len(ladder):
+        ck, t = ladder[i]
+        rc, out = sh(ytdlp_cmd(ck or cookies) + common
+                     + ['--merge-output-format', 'mp4', '--no-playlist', '-o', dest]
+                     + t + [url], 420)
         for ext in ('.mp4', '.mkv', '.webm'):
             p = day_dir / ('clip_' + r['id'] + ext)
             if p.exists() and p.stat().st_size > 100000:
-                r['en'] = extract_subs(r, day_dir)
+                r['en'] = extract_subs(r, day_dir) or ''
                 if r['en']:
                     log('   英文字幕已抓到 ' + str(len(r['en'])) + ' 字, AI会先翻译再解读')
+                else:
+                    log('   字幕这次被YouTube限流没给, AI按标题简介写, 视频不浪费')
                 return p
         low = out.lower()
         last = out.strip().splitlines()[-1][:120] if out.strip() else ''
         if 'could not copy' in low:
             lock = True
+        if ('http error 429' in low) or ('too many requests' in low):
+            if i < 4:
+                log('   YouTube限流(429): 字幕先不要了, 等40秒只下画面...')
+                time.sleep(40)
+                i = 4
+                continue
+            log('   还是429, 这条先放弃')
+            break
         if ('sign in to confirm' in low) or ('not a bot' in low):
             log('   YouTube要人机验证, 换带cookies的方式再试(Edge全关 或 已有yt_cookies.txt)...')
+        time.sleep(6)
+        i += 1
     if lock:
         log('   [提示] Edge的cookie文件被占用: 办法一 taskkill /F /IM msedge.exe 后重跑;')
         log('   [提示] 办法二 导出yt_cookies.txt放到本文件夹, 以后不用再关浏览器。')
@@ -265,6 +284,8 @@ def download_clip(r, day_dir, cookies):
 
 
 # vidtrans1
+
+
 def strip_subs(raw):
     out = []
     for ln in raw.splitlines():
