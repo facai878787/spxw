@@ -230,6 +230,9 @@ def pick_stories(cookies):
     return detail
 
 # vidlim1
+
+
+# vidlim2
 def download_clip(r, day_dir, cookies):
     dest = str(day_dir / ('clip_' + r['id'] + '.%(ext)s'))
     url = 'https://www.youtube.com/watch?v=' + r['id']
@@ -238,11 +241,11 @@ def download_clip(r, day_dir, cookies):
     common = ['--retries', '3', '--fragment-retries', '3']
     sec = fmt + subs + ['--download-sections', '*0-' + str(CFG['clip_seconds']),
                         '--force-keyframes-at-cuts']
+    nosec = fmt + ['--download-sections', '*0-' + str(CFG['clip_seconds'])]
+    prog = ['-f', 'b[height<=720]/b', '--max-filesize', '300M']
     full = fmt + subs + ['--max-filesize', '400M']
-    nosec = fmt + ['--download-sections', '*0-' + str(CFG['clip_seconds']),
-                   '--force-keyframes-at-cuts']
-    ladder = [(False, sec), (True, sec), (False, full), (True, full),
-              (False, nosec), (True, nosec)]
+    ladder = [(False, sec), (True, sec), (False, nosec), (True, nosec),
+              (False, prog), (True, prog), (False, full), (True, full)]
     last = ''
     lock = False
     i = 0
@@ -265,13 +268,22 @@ def download_clip(r, day_dir, cookies):
         if 'could not copy' in low:
             lock = True
         if ('http error 429' in low) or ('too many requests' in low):
-            if i < 4:
+            if i < 2:
                 log('   YouTube限流(429): 字幕先不要了, 等40秒只下画面...')
                 time.sleep(40)
-                i = 4
+                i = 2
                 continue
             log('   还是429, 这条先放弃')
             break
+        if 'ffmpeg exited' in low:
+            if i < 4:
+                log('   ffmpeg切段崩了, 换不用切段的方式再试...')
+                i = 4
+                continue
+            if i < 6:
+                log('   还是崩, 换单文件整段方式再试...')
+                i = 6
+                continue
         if ('sign in to confirm' in low) or ('not a bot' in low):
             log('   YouTube要人机验证, 换带cookies的方式再试(Edge全关 或 已有yt_cookies.txt)...')
         time.sleep(6)
