@@ -428,15 +428,20 @@ def ai_call(prompt):
 
 
 # vidstyle2
+
+
+# vidstyle3
 def build_script_txt(stories):
     lines = ['你是国际新闻视频解说员。用大白话讲, 像跟朋友聊天一样, 普通人一听就懂。每条素材附有一段视频原文(英文自动字幕, 可能有识别错误)。']
     lo = len(stories) * 120
     hi = len(stories) * 140
-    lines.append('要求: 总共' + str(lo) + '到' + str(hi) + '字(共' + str(len(stories)) + '条新闻, 每条约130字); 开场白一句话点明这是今日国际新闻简报;')
+    lines.append('要求: 总共' + str(lo) + '到' + str(hi) + '字(共' + str(len(stories)) + '条新闻, 每条约130字);')
+    lines.append('开场白两句话: 欢迎收看, 今天给你讲' + str(len(stories)) + '条国际新闻, 顺便点一下第一条是什么;')
+    lines.append('每条新闻的开头要有过渡句点明条数, 比如' + chr(34) + '第二条新闻, ...' + chr(34) + '或' + chr(34) + '接下来看第三条' + chr(34) + ', 让人清楚换条了;')
     lines.append('每条新闻: 先用1到2句中文把原文意思翻译讲准(谁、发生了什么、关键数字);')
     lines.append('再说大白话口语解读背景或影响(说人话, 普通人一听就懂); 原文太短或看不懂就按标题简介写, 不要编造;')
-    lines.append('条与条之间自然过渡; 结尾一句话引导关注(明天继续带你看)。')
-    lines.append('不出现来源、编译、记者名、网址。不要标题、不要序号、不要表情、不要任何解释, 只输出正文。素材:')
+    lines.append('最后一条讲完, 结尾一句话引导关注(明天继续带你看)。')
+    lines.append('不出现在来源、编译、记者名、网址。不要标题、不要序号、不要表情、不要任何解释, 只输出正文。素材:')
     for i, r in enumerate(stories, 1):
         lines.append(str(i) + '. [' + r.get('channel', '').rsplit('/', 2)[-2] + '] ' + r['title'])
         d = re.sub('https?://[^ ]+', ' ', r.get('desc', ''))
