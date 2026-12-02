@@ -1,16 +1,18 @@
 {
  "channels": [
-  "https://www.youtube.com/@Reuters/videos",
-  "https://www.youtube.com/@dwnews/videos",
-  "https://www.youtube.com/@CNBC/videos",
-  "https://www.youtube.com/@aljazeeraenglish/videos"
+  "https://www.youtube.com/@AFP/videos",
+  "https://www.youtube.com/@APArchive/videos",
+  "https://www.youtube.com/@newsflare/videos",
+  "https://www.youtube.com/@ViralHog/videos",
+  "https://www.youtube.com/@DailyDoseOfInternet/videos",
+  "https://www.youtube.com/@Reuters/videos"
  ],
- "max_stories": 6,
+ "max_stories": 5,
  "fresh_hours": 6,
  "voice": "zh-CN-YunxiNeural",
  "font": "Microsoft YaHei",
  "fontfile": "",
  "fontsdir": "",
  "out_root": "D:/视频简报",
- "clip_seconds": 100
+ "clip_seconds": 180
 }
