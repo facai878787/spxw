@@ -521,6 +521,83 @@ def cogvideo_gen(key, prompt, path):
         return None
 
 
+def cogvideo_img2vid(key, prompt, img_path, path):
+    """智谱CogVideoX图生视频(免费): 传入一张图让画面动起来; 异步轮询, 失败返回None"""
+    if not (key or "").strip():
+        return None
+    try:
+        import base64
+        b64 = base64.b64encode(Path(img_path).read_bytes()).decode()
+        task_id = ""
+        for k in range(3):
+            r = requests.post(
+                "https://open.bigmodel.cn/api/paas/v4/videos/generations",
+                headers={"Authorization": "Bearer " + key},
+                json={"model": CV_MODEL,
+                      "prompt": prompt[:800],
+                      "image_url": "data:image/jpeg;base64," + b64,
+                      "quality": "quality",
+                      "with_audio": False,
+                      "duration": 10},
+                timeout=60)
+            data = r.json()
+            task_id = data.get("id") or ""
+            if task_id:
+                break
+            log("   [主播动态] 提交受限(第" + str(k + 1) + "次), 30秒后重试: " + r.text[:80])
+            time.sleep(30)
+        if not task_id:
+            return None
+        for _ in range(60):
+            time.sleep(10)
+            q = requests.get(
+                "https://open.bigmodel.cn/api/paas/v4/async-result/" + task_id,
+                headers={"Authorization": "Bearer " + key}, timeout=60)
+            qd = q.json()
+            st = str(qd.get("task_status") or "")
+            if st == "SUCCESS":
+                vr = qd.get("video_result") or []
+                u = (vr[0].get("url") if vr else "") or ""
+                if not u:
+                    return None
+                cr = requests.get(u, timeout=180)
+                if len(cr.content) < 50000:
+                    return None
+                Path(path).write_bytes(cr.content)
+                return path
+            if st == "FAIL":
+                log("   [主播动态] 生成失败, 退回静态主播图")
+                return None
+        log("   [主播动态] 等待超时, 退回静态主播图")
+        return None
+    except Exception as e:
+        log("   [主播动态] 异常, 退回静态主播图: " + str(e)[:70])
+        return None
+
+
+ANCHOR_DYN_PROMPT = (
+    "电视新闻直播现场, 两位新闻主播正在实时播报新闻: 男主播和女主播轮流开口说话, "
+    "有自然的手势动作, 点头, 眼神交流和互相配合的互动, 表情生动专业真实, "
+    "新闻演播室灯光稳定, 镜头固定不动, 真人实拍质感")
+
+
+def ensure_anchor_dyn(cfg):
+    """生成(或复用缓存)动态演播室片段: 双主播有手势/互动, 10秒循环用; 失败返回None"""
+    adir = BASE / "anchors"
+    dyn = adir / "anchor_dyn.mp4"
+    if dyn.exists() and dyn.stat().st_size > 100000:
+        return dyn
+    imgs = ensure_anchors(cfg)
+    if not imgs:
+        return None
+    duo = adir / "duo.jpg"
+    log("   [主播动态] 正在用AI让主播动起来(首次约1-3分钟, 之后永久缓存)...")
+    got = cogvideo_img2vid(str(cfg.get("ai_api_key") or ""), ANCHOR_DYN_PROMPT, duo, dyn)
+    if got and dyn.exists() and dyn.stat().st_size > 100000:
+        return dyn
+    return None
+
+
 def fallback_image(path):
     """啥图都没有时的最后兜底: 星空图(深蓝紫渐变+满天星+光晕), 保证不空屏"""
     from PIL import Image, ImageDraw, ImageFilter
@@ -802,21 +879,29 @@ def wrap_caption(s, width=15):
 
 
 def make_subs(items, day_dir):
+    # 读到哪句放哪句: 一句话拆成几行, 每行按字数比例分配时间片, 屏幕上永远只有一行
     lines = []
     cues = []
     t = 0.35
-    for i, it in enumerate(items):
-        s, d, p = it[0], it[1], it[2]
+    idx = 0
+    for it in items:
+        s, d = it[0], it[1]
         sp = it[3] if len(it) > 3 else "旁白"
         end = t + d
-        wrapped = wrap_caption(s)
-        lines.append(str(i + 1))
-        lines.append(srt_time(t) + " --> " + srt_time(end))
-        lines.append(wrapped)
-        lines.append("")
-        tf = day_dir / ("cap_" + str(i).zfill(3) + ".txt")
-        tf.write_text(wrapped, encoding="utf-8")
-        cues.append((tf.name, round(t, 2), round(end, 2), sp))
+        segs = wrap_caption(s).split(chr(10))
+        total_chars = sum(len(x) for x in segs) or 1
+        tcur = t
+        for j, ln in enumerate(segs):
+            lend = end if j == len(segs) - 1 else tcur + d * (len(ln) / float(total_chars))
+            lines.append(str(idx + 1))
+            lines.append(srt_time(tcur) + " --> " + srt_time(lend))
+            lines.append(ln)
+            lines.append("")
+            tf = day_dir / ("cap_" + str(idx).zfill(3) + ".txt")
+            tf.write_text(ln, encoding="utf-8")
+            cues.append((tf.name, round(tcur, 2), round(lend, 2), sp))
+            tcur = lend
+            idx += 1
         t = end + 0.3
     p = day_dir / "subs.srt"
     p.write_text(chr(10).join(lines), encoding="utf-8")
@@ -912,27 +997,47 @@ def anchor_window_clip(img, total, day_dir, tag):
 
 
 def apply_anchors(cfg, base, ranges_a, ranges_b, total, day_dir):
-    """男主播说话时叠男主播窗口, 女主播说话时叠女主播窗口, 旁白时全屏实拍画面"""
-    imgs = ensure_anchors(cfg)
-    if not imgs:
+    """男主播说话时叠男主播窗口, 女主播说话时叠女主播窗口, 旁白时全屏实拍画面
+    优先用动态演播室片段(主播有手势互动), 失败退回静态图推近"""
+    if not ensure_anchors(cfg):
         log("[主播] 主播形象没生成成功(生图失败/没填ai_api_key), 这版用纯画面")
         return base
-    aclip = anchor_window_clip(imgs[0], total, day_dir, "awin_a")
-    bclip = anchor_window_clip(imgs[1], total, day_dir, "awin_b")
-    if not aclip or not bclip:
-        return base
-    log("   [主播] 男主播出现" + str(len(ranges_a)) + "段, 女主播出现" + str(len(ranges_b))
-        + "段, 其余时间全屏实拍画面")
+    dyn = ensure_anchor_dyn(cfg)
 
     def expr(rs):
         return "+".join("between(t," + str(a) + "," + str(b) + ")" for a, b in rs) or "0"
 
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    newbase = day_dir / "base_aw.mp4"
+    if dyn:
+        # 动态版: 一个输入, 男主播=裁左54%, 女主播=裁右46%, 循环铺满全片
+        fc = ("[1:v]crop=iw*54/100:ih:0:0,scale=1080:660,setsar=1,format=yuv420p[wa];"
+              "[1:v]crop=iw*46/100:ih:iw*54/100:0,scale=1080:660,setsar=1,format=yuv420p[wb];"
+              "[0:v][wa]overlay=0:0:enable='" + expr(ranges_a) + "'[v1];"
+              "[v1][wb]overlay=0:0:enable='" + expr(ranges_b) + "'[vout]")
+        subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(base),
+                        "-stream_loop", "-1", "-t", str(round(total + 1.0, 2)),
+                        "-i", str(dyn),
+                        "-filter_complex", fc, "-map", "[vout]", "-an",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                        "-pix_fmt", "yuv420p", "-t", str(round(total + 0.5, 2)),
+                        str(newbase)], check=False)
+        if newbase.exists() and newbase.stat().st_size > 100000:
+            log("   [主播] 动态演播室(主播会动有互动): 男主播" + str(len(ranges_a))
+                + "段, 女主播" + str(len(ranges_b)) + "段, 其余全屏实拍")
+            return newbase
+        log("   [主播] 动态版合成失败, 退回静态图")
+    imgs = ensure_anchors(cfg)
+    aclip = anchor_window_clip(imgs[0], total, day_dir, "awin_a")
+    bclip = anchor_window_clip(imgs[1], total, day_dir, "awin_b")
+    if not aclip or not bclip:
+        return base
+    log("   [主播] 静态主播图: 男主播" + str(len(ranges_a)) + "段, 女主播"
+        + str(len(ranges_b)) + "段, 其余时间全屏实拍画面")
     fc = ("[1:v]format=yuv420p[wa];[2:v]format=yuv420p[wb];"
           "[0:v][wa]overlay=0:0:enable='" + expr(ranges_a) + "'[v1];"
           "[v1][wb]overlay=0:0:enable='" + expr(ranges_b) + "'[vout]")
-    newbase = day_dir / "base_aw.mp4"
-    import imageio_ffmpeg
-    ff = imageio_ffmpeg.get_ffmpeg_exe()
     subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(base),
                     "-i", str(aclip), "-i", str(bclip),
                     "-filter_complex", fc, "-map", "[vout]", "-an",
@@ -1089,7 +1194,7 @@ def final_mix(base, narration, cues, day_dir, out_name):
                          + ":textfile=" + q + tf + q
                          + ":fontcolor=white:borderw=3:bordercolor=black"
                          + ":expansion=none"
-                         + ":fontsize=54:x=(w-text_w)/2:y=h-th-260"
+                         + ":fontsize=58:x=(w-text_w)/2:y=h-th-300"
                          + ":enable=" + q + "between(t," + str(t0) + "," + str(t1) + ")" + q)
         vf = ",".join(parts)
     else:
@@ -1269,9 +1374,12 @@ def run_video(mode="weird"):
     (day_dir / "subs.srt").write_text(subs.read_text(encoding="utf-8"), encoding="utf-8")
     n_real = sum(1 for s in vsrc if s == "实拍")
     n_dyn = sum(1 for s in vsrc if s == "AI动态")
+    tip = ""
+    if not str(cfg.get("pixabay_api_key") or "").strip() and n_real < N_SHOTS:
+        tip = "(想要更多实拍就去pixabay.com注册拿免费密钥填进news_config.json的pixabay_api_key)"
     log("画面统计: 真人实拍 " + str(n_real) + "/" + str(N_SHOTS)
         + ", AI动态 " + str(n_dyn) + "/" + str(N_SHOTS)
-        + ", 其余AI静图/兜底(实拍越多越真实; 想要更多实拍就去pixabay.com注册拿免费密钥填进news_config.json的pixabay_api_key)")
+        + ", 其余AI静图/兜底" + tip)
     seen[seen_key(picked["link"])] = int(time.time())
     save_json(SEEN_PATH, seen)
     log("")
