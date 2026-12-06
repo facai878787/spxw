@@ -674,8 +674,8 @@ def fallback_image(path):
     return path
 
 
-def shot_queries(cfg, shots):
-    """把每个中文镜头描述翻译成Pexels可搜的英文实拍素材搜索词; 没配置/失败返回[]"""
+def shot_queries(cfg, shots, topic=""):
+    """把每个中文镜头描述翻译成素材库可搜的英文实拍搜索词; 每条强制带新闻主题词防无关风景; 没配置/失败返回[]"""
     if not (str(cfg.get("pixabay_api_key") or "").strip()
             or str(cfg.get("pexels_api_key") or "").strip()):
         return []
@@ -685,32 +685,36 @@ def shot_queries(cfg, shots):
                 "你是视频素材库搜索助手。把每个中文镜头描述变成2-5个"
                 "英文单词的实拍素材搜索词(用于Pixabay/Pexels视频库), "
                 "搜索词要描述真实世界里会有的实拍画面。"
-                "硬规则: 搜索词必须是场景/物件/环境/动作(如交易大厅屏幕、工厂流水线、"
-                "城市夜景、硬币特写、服务器机房、工地机械), 严禁出现人物类词"
-                "(reporter/journalist/interview/speech/politician/press conference/"
-                "anchor/man/woman/person/talking/speaker/crowd face等), "
-                "因为人物讲话镜头会被自动弃用。"
+                "硬规则1: 每条搜索词都必须包含这条新闻主题的英文说法(主题在用户消息第一行给出, "
+                "例如主题是比特币就要带bitcoin或cryptocurrency), 保证画面紧扣新闻主题。"
+                "硬规则2: 严禁与主题无关的万金油词——city night / urban skyline / nature / "
+                "forest / ocean / sky / cows / farm / soil / sunset 一律不准出现; "
+                "画面必须和这条新闻说的是同一件事, 想不到贴题的搜索词就输出空字符串。"
+                "硬规则3: 禁用有歧义的英文词——mining会搜到真实挖土矿场(加密货币挖矿要用"
+                "cryptocurrency coins), apple会搜到水果。"
+                "硬规则4: 搜索词必须是场景/物件/环境/动作(如比特币硬币特写、交易图表屏幕、"
+                "服务器机房), 严禁人物类词(reporter/journalist/interview/speech/politician/"
+                "press conference/anchor/man/woman/person/talking/speaker/crowd face等), "
+                "人物讲话镜头会被自动弃用。"
                 "只输出JSON, 不要多余文字。"},
             {"role": "user", "content":
-                "镜头列表:" + chr(10).join(
+                "这条新闻的主题(每条英文搜索词都必须包含它的英文说法): " + str(topic or "未知")
+                + chr(10) + "镜头列表:" + chr(10).join(
                     str(i + 1) + ". " + str(s) for i, s in enumerate(shots))
                 + chr(10) + chr(10) + "只输出JSON, 格式: {queries: [[镜头1搜索词A, 镜头1搜索词B], [镜头2搜索词A, 镜头2搜索词B], ...]}, "
-                "每个镜头给2个不同角度的搜索词(第一个搜不到还有备选), "
-                "子数组数量必须和镜头数一致, 例如: [[stock market trading floor, stock chart screen], "
-                "[bitcoin coins closeup, cryptocurrency mining], [city night traffic, urban skyline night]]"},
+                "每个镜头给2个不同角度的搜索词(第一个搜不到还有备用), "
+                "子数组数量必须和镜头数一致, 主题是比特币时应类似: "
+                "[[bitcoin chart crash, cryptocurrency trading screen], "
+                "[bitcoin coins closeup, crypto digital wallet]]"},
         ], temperature=0.3, max_tokens=1200)
         data = parse_json_block(out)
         qs = []
         for x in (data.get("queries") or []):
             if isinstance(x, list):
                 pair = [str(i).strip() for i in x if str(i).strip()]
-                qs.append(pair or ["news city night"])
+                qs.append(pair or [])
             elif str(x).strip():
                 qs.append([str(x).strip()])
-        if not qs:
-            return []
-        while len(qs) < len(shots):
-            qs.append(["news city night"])
         return qs[:len(shots)]
     except Exception as e:
         log("   [实拍素材] 搜索词翻译失败, 本轮不用实拍库: " + str(e)[:60])
@@ -784,6 +788,14 @@ def pixabay_find(key, query, path, cfg=None):
                 + " (密钥不对或限流, 自动改用AI画面)")
             return None
         hits = r.json().get("hits") or []
+        # 相关性过滤: 素材的tags必须和搜索词有词根交集, 否则跳过(防止搜bitcoin出来奶牛/挖土)
+        q_words = [w for w in re.split(r"[^a-zA-Z0-9]+", str(query).lower()) if len(w) >= 4]
+        related = []
+        for v in hits:
+            tags = str(v.get("tags") or "").lower()
+            if any(w in tags for w in q_words):
+                related.append(v)
+        hits = related or hits
         random.shuffle(hits)
         cands = []
         for v in hits:
@@ -999,13 +1011,13 @@ def fetch_event_clips(cfg, day_dir, ev_urls):
     return out
 
 
-def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
+def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None, title=""):
     """每个镜头优先级: 原文事件视频片段 -> 原文现场照片 -> 素材库实拍视频 -> 复用真实片段 -> AI兜底
     返回 (stills, clips, srcs); 拿不到的位置clips是None, srcs标注来源"""
     key = cfg.get("ai_api_key") or ""
     pk = str(cfg.get("pixabay_api_key") or "").strip()
     pk2 = str(cfg.get("pexels_api_key") or "").strip()
-    queries = shot_queries(cfg, shots) if (pk or pk2) else []
+    queries = shot_queries(cfg, shots, topic=title) if (pk or pk2) else []
     event_clips = fetch_event_clips(cfg, day_dir, article_vids)
     if article_imgs:
         log("[画面] 原文里找到" + str(min(6, len(article_imgs))) + "张现场照片, 优先当画面(比AI图真实)")
@@ -1658,7 +1670,7 @@ def run_video(mode="weird"):
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
     log("[画面] " + str(min(N_SHOTS, len(data["shots"]))) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
-    image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs, ev_vids)
+    image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs, ev_vids, title=vtitle)
     # ---- 配音 ----
     log("[配音] edge-tts 逐句合成" + ("(男主播A+女主播B+旁白)..." if is_news else "..."))
     tts_items = tts_all(say, day_dir)
