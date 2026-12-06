@@ -293,7 +293,9 @@ def fetch_article(url):
         u = img.get("src") or img.get("data-src")
         if u and u.startswith("http") and u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
             imgs.append(u)
-    # 事件视频直链: og:video / <video><source>, 只要mp4直链(很多新闻站有), m3u8流不要
+    # 事件视频四路找: mp4直链 / m3u8流 / Brightcove播放器(AlJazeera等大站都用) / 内嵌YouTube
+    # 关键线索大多藏在script/JSON-LD里, 所以直接在原始HTML上正则, 不受上面decompose影响
+    raw = r.text
     vids = []
     for m in soup.find_all("meta", attrs={"property": ["og:video:secure_url", "og:video:url", "og:video"]}):
         if m.get("content"):
@@ -304,13 +306,26 @@ def fetch_article(url):
         for s in v.find_all("source"):
             if s.get("src"):
                 vids.append(s.get("src"))
-    vids = [u for u in vids if u and u.startswith("http")
-            and ".mp4" in u.lower() and ".m3u8" not in u.lower()]
+    vids += re.findall(r'https?://[^"<> ]+[.]mp4[^"<> ]*', raw)
+    vids += re.findall(r'https?://[^"<> ]+[.]m3u8[^"<> ]*', raw)
+    vids += re.findall(r'https?://players[.]brightcove[.]net/[^"<> ]+videoId=[0-9]+', raw)
+    vids += ["https://www.youtube.com/watch?v=" + y
+             for y in re.findall(r'youtube[.]com/embed/([A-Za-z0-9_-]{6,20})', raw)]
     out_v = []
     for u in vids:
+        if not u:
+            continue
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith("http"):
+            continue
+        # JSON里转义的斜杠和&符号还原, 否则下载会404
+        u = u.replace(chr(92) + "/", "/").replace(chr(92) + "u0026", "&")
         if u not in out_v:
             out_v.append(u)
-    return txt, imgs[:6], out_v[:2]
+    # mp4/m3u8直链优先, 播放器链接殿后; 最多4条
+    out_v.sort(key=lambda x: 0 if (".mp4" in x.lower() or ".m3u8" in x.lower()) else 1)
+    return txt, imgs[:6], out_v[:4]
 
 
 # --------------------------------------------------------------------------
@@ -835,60 +850,118 @@ def pexels_find(key, query, path, cfg=None):
         return None
 
 
+def _split_event_segments(ff, raw, day_dir, tag, out, max_seg=4):
+    """把下载好的事件视频拆成每10秒一段, 最多max_seg段, 成功的段加进out"""
+    for si in range(max_seg):
+        seg = day_dir / (tag + "_" + str(si) + ".mp4")
+        try:
+            subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(si * 10),
+                            "-t", "10", "-i", str(raw),
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                            "-an", "-r", str(FPS), str(seg)], check=True,
+                           capture_output=True, timeout=120)
+        except Exception:
+            continue
+        if seg.exists() and seg.stat().st_size > 200000:
+            out.append(seg)
+
+
+def _ytdlp_ready():
+    try:
+        import yt_dlp   # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def fetch_event_clips(cfg, day_dir, ev_urls):
-    """下载原文页里的事件视频(mp4直链, 最多2个, 每个只拿前40MB), 拆成几段10秒片段;
+    """下载原文页里的事件视频, 拆成10秒片段(总共最多8段);
+    支持三种来源: mp4直链 / m3u8流(ffmpeg直接拉) / Brightcove和YouTube播放器(用免费下载器yt-dlp);
     这些是"真发生的现场画面", 优先于素材库; 失败返回[]"""
     import imageio_ffmpeg
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     out = []
-    for vi, u in enumerate((ev_urls or [])[:2]):
+    urls = list(ev_urls or [])[:4]
+    # mp4/m3u8直链在前, 播放器链接殿后(更稳)
+    urls.sort(key=lambda x: 0 if (".mp4" in x.lower() or ".m3u8" in x.lower()) else 1)
+    for vi, u in enumerate(urls):
+        if len(out) >= 8:
+            break
+        kind = "mp4" if ".mp4" in u.lower() else ("m3u8" if ".m3u8" in u.lower()
+               else ("bc" if "brightcove" in u.lower() else "yt"))
         try:
             raw = day_dir / ("event_raw_" + str(vi) + ".mp4")
-            rr = requests.get(u, headers={"User-Agent": "Mozilla/5.0",
-                                          "Referer": u}, timeout=60, stream=True)
-            if rr.status_code != 200:
-                continue
-            n = 0
-            with open(raw, "wb") as f:
-                for chunk in rr.iter_content(65536):
-                    f.write(chunk)
-                    n += len(chunk)
-                    if n > 40 * 1024 * 1024:
-                        break
+            if kind == "mp4":
+                rr = requests.get(u, headers={"User-Agent": "Mozilla/5.0",
+                                              "Referer": u}, timeout=60, stream=True)
+                if rr.status_code != 200:
+                    continue
+                n = 0
+                with open(raw, "wb") as f:
+                    for chunk in rr.iter_content(65536):
+                        f.write(chunk)
+                        n += len(chunk)
+                        if n > 40 * 1024 * 1024:
+                            break
+            elif kind == "m3u8":
+                subprocess.run([ff, "-y", "-loglevel", "error",
+                                "-headers", "User-Agent: Mozilla/5.0",
+                                "-i", u, "-t", "40",
+                                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                                "-an", "-r", str(FPS), str(raw)],
+                               check=True, capture_output=True, timeout=240)
+            else:
+                if not _ytdlp_ready():
+                    log("   [事件视频] 第一次需要装免费下载组件yt-dlp, 正在自动安装(只装一次)...")
+                    try:
+                        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "yt-dlp"],
+                                       timeout=300)
+                    except Exception:
+                        pass
+                    if not _ytdlp_ready():
+                        log("   [事件视频] yt-dlp没装上(检查网络), 这篇先用照片和素材库")
+                        continue
+                # 只拿前60秒+限制720p, 用imageio自带的ffmpeg做转码
+                cmd = [sys.executable, "-m", "yt_dlp",
+                       "--ffmpeg-location", ff,
+                       "-f", "b[height<=720]/bv*[height<=720]+ba/b",
+                       "--download-sections", "*0-60",
+                       "--no-playlist", "--max-filesize", "45M",
+                       "-o", str(day_dir / ("event_raw_" + str(vi) + ".%(ext)s")),
+                       u]
+                subprocess.run(cmd, capture_output=True, timeout=300)
+                got = [g for g in day_dir.glob("event_raw_" + str(vi) + ".*")
+                       if g.suffix.lower() in (".mp4", ".mkv", ".webm", ".ts")]
+                if not got:
+                    log("   [事件视频] 播放器里的视频下载失败(可能有地区限制), 换下一个来源")
+                    continue
+                raw = got[0]
             if not raw.exists() or raw.stat().st_size < 1000000:
                 continue
-            # 拆段: 每10秒一段, 最多4段
-            for si in range(4):
-                seg = day_dir / ("event_" + str(vi) + "_" + str(si) + ".mp4")
-                try:
-                    subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(si * 10),
-                                    "-t", "10", "-i", str(raw),
-                                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                                    "-an", "-r", str(FPS), str(seg)], check=True,
-                                   capture_output=True, timeout=120)
-                except Exception:
-                    continue
-                if seg.exists() and seg.stat().st_size > 200000:
-                    out.append(seg)
+            _split_event_segments(ff, raw, day_dir, "event_" + str(vi), out)
             try:
                 raw.unlink()
             except Exception:
                 pass
-            if out:
-                log("   [事件视频] 原文页里抓到真实现场视频, 已拆成" + str(len(out)) + "段真实画面")
         except Exception as e:
-            log("   [事件视频] 原文视频抓不了(不影响出片): " + str(e)[:60])
+            log("   [事件视频] 单个来源失败(不影响出片): " + str(e)[:60])
+    if out:
+        log("   [事件视频] 原文页里抓到真实现场视频, 已拆成" + str(len(out)) + "段真实画面")
+    else:
+        log("   [事件视频] 原文页没有能下载的现场视频, 改用原文现场照片+实拍素材库")
     return out
 
 
 def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
-    """每个镜头优先级: Pexels真人实拍视频 -> 智谱AI动态段 -> AI静图 -> 原文图 -> 星空兜底
+    """每个镜头优先级: 原文事件视频片段 -> 原文现场照片 -> 素材库实拍视频 -> 复用真实片段 -> AI兜底
     返回 (stills, clips, srcs); 拿不到的位置clips是None, srcs标注来源"""
     key = cfg.get("ai_api_key") or ""
     pk = str(cfg.get("pixabay_api_key") or "").strip()
     pk2 = str(cfg.get("pexels_api_key") or "").strip()
     queries = shot_queries(cfg, shots) if (pk or pk2) else []
     event_clips = fetch_event_clips(cfg, day_dir, article_vids)
+    if article_imgs:
+        log("[画面] 原文里找到" + str(min(6, len(article_imgs))) + "张现场照片, 优先当画面(比AI图真实)")
     stills, clips, srcs = [], [], []
     for i, sp in enumerate(shots[:N_SHOTS]):
         clip = None
@@ -897,32 +970,47 @@ def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
         if event_clips:
             clip = event_clips[i % len(event_clips)]
             src = "实拍"
-        if pk and i < len(queries) and not clip:
+        # 其次: 原文里的现场照片(真实、跟事件对应, 后面Ken Burns运镜让它动起来)
+        # 参考抖音同类视频: 真实现场照片比无关的风景素材强得多
+        still_ph = None
+        if not clip and i < len(article_imgs):
+            still_ph = download_image(article_imgs[i % len(article_imgs)],
+                                      day_dir / ("src_" + str(i).zfill(2) + ".png"))
+            if still_ph and not src:
+                src = "实拍"
+        # 再次: 素材库实拍视频
+        if not clip and not still_ph and pk and i < len(queries):
             for q in queries[i]:
                 clip = pixabay_find(pk, q, day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
                 if clip:
                     src = "实拍"
                     break
-        if not clip and pk2 and i < len(queries):
+        if not clip and not still_ph and pk2 and i < len(queries):
             for q in queries[i]:
                 clip = pexels_find(pk2, q, day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
                 if clip:
                     src = "实拍"
                     break
         # AI画面降为最后兜底: 库里没搜到就复用本支已抓到的真实片段, 保证全片尽量都是真实画面
-        if not clip and any(clips):
+        if not clip and not still_ph and any(clips):
             have = [k for k in range(len(clips)) if clips[k]]
             clip = clips[have[i % len(have)]]
             src = "实拍"
-        if not clip:
+        if not clip and not still_ph:
             clip = cogvideo_gen(key, sp, day_dir / ("clip_" + str(i).zfill(2) + ".mp4"))
             if clip:
                 src = "AI动态"
-        still = ai_image_gen(key, sp, day_dir / ("img_" + str(i).zfill(2) + ".png"))
-        if not still and i < len(article_imgs):
-            still = download_image(article_imgs[i], day_dir / ("src_" + str(i).zfill(2) + ".png"))
-        if not still:
+        if still_ph:
+            still = still_ph
+        elif clip:
+            # 有动态片段时静图用不上, 不浪费AI生图时间
             still = fallback_image(day_dir / ("fb_" + str(i).zfill(2) + ".png"))
+        else:
+            still = ai_image_gen(key, sp, day_dir / ("img_" + str(i).zfill(2) + ".png"))
+            if not still and i < len(article_imgs):
+                still = download_image(article_imgs[i], day_dir / ("src_" + str(i).zfill(2) + ".png"))
+            if not still:
+                still = fallback_image(day_dir / ("fb_" + str(i).zfill(2) + ".png"))
         if not src:
             src = "AI静图"
         stills.append(still)
