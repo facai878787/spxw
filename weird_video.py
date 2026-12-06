@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-猎奇解说视频流水线(全自动成品竖屏视频)
+猎奇解说视频流水线(全自动成品竖屏视频, 动态画面版v2)
 流程: 抓国外猎奇新闻RSS(CBS猎奇频道/Futurism/LiveScience/NYPost) ->
-     AI写成抖音悬疑解说词(标题+10-14句短句+5个画面描述) ->
-     智谱CogView生成配图(失败回落原文图/纯色底图) ->
-     edge-tts配音 -> 竖屏1080x1920逐段合成(画面缓慢放大) ->
-     烧录大字幕 -> 合成成品mp4
+     AI写成抖音悬疑解说词(标题+10-14句短句+6个动态镜头描述) ->
+     edge-tts配音 -> 每个镜头一段画面:
+       优先智谱CogVideoX-Flash(免费)生成会动的视频段(竖屏, 最长10秒),
+       生成失败自动退回智谱CogView静态图+镜头运动兜底, 再不行深色底图 ->
+     竖屏1080x1920逐段拼接 -> 烧录大字幕 -> 合成成品mp4
 
 运行: python weird_video.py          (出一支视频就退出)
      python weird_video.py --loop   (循环, 每2小时自动出一支)
@@ -42,7 +43,8 @@ SEEN_PATH = BASE / "weird_seen.json"
 OUT_ROOT = Path("D:/视频简报/猎奇视频")
 VOICE = "zh-CN-YunxiNeural"
 W, H, FPS = 1080, 1920, 25
-N_IMAGES = 4          # 一支视频用几张画面
+N_SHOTS = 6           # 一支视频用几个镜头(每个镜头先出静图兜底, 再尝试AI视频段)
+CV_MODEL = "cogvideox-flash"   # 智谱免费视频生成模型(和CogView同一个key)
 MIN_TEXT = 300        # 原文正文少于这个字数就换下一篇
 FRESH_HOURS = 36      # 只抓最近36小时的猎奇新闻
 LOOP_MINUTES = 120
@@ -92,11 +94,11 @@ VID_USER_TMPL = """
 {{
   "title": "视频标题, 20-30个字, 悬念钩子风, 不用震惊体, 不带序号",
   "lines": ["解说短句", "解说短句", "(一共写10-14句, 每句不超过28个字, 第一句必须是钩子开场, 最后一句是给观众的互动提问)"],
-  "image_prompts": ["配图画面描述", "配图画面描述", "(一共写5个, 每个不超过40个字的中文画面描述, 悬疑暗色调, 画面里绝不出现任何文字字母数字)"]
+  "shots": ["动态镜头描述", "动态镜头描述", "(一共写6个, 每个不超过45个字的中文镜头描述, 描述一个会动的画面+镜头怎么动, 悬疑暗色调, 例如: 深夜树林边缘一个黑影缓缓穿过, 镜头跟随。画面里绝不出现任何文字字母数字)"]
 }}
 
 要求: lines里的短句连起来念就是完整解说词, 要有起承转合: 钩子开场 -> 事件经过 -> 细节展开 -> 转折悬念 -> 留给观众的互动提问。
-image_prompts描述的是配画面用的图, 要跟解说内容对得上: 比如讲到目击就描述夜空里的光点, 讲到考古就描述发掘现场。
+shots是拍视频用的分镜头, 要跟解说内容对得上且按解说顺序排: 比如讲到目击就描述夜空里移动的光点, 讲到考古就描述发掘现场扫过的镜头, 每个镜头都要有动感(东西在动/镜头在动)。
 """
 
 
@@ -304,7 +306,7 @@ def parse_json_block(text):
 
 
 # --------------------------------------------------------------------------
-# 配图
+# 配图 + AI动态视频段
 # --------------------------------------------------------------------------
 def ai_image_gen(key, prompt, path):
     """智谱CogView-3-Flash(免费)生成一张横版图, 失败返回None"""
@@ -343,6 +345,55 @@ def download_image(url, path):
     return None
 
 
+def cogvideo_gen(key, prompt, path):
+    """智谱CogVideoX-Flash(免费)生成一段会动的竖屏视频, 成功返回本地文件, 失败返回None
+    异步接口: 提交任务 -> 轮询 async-result -> 下载mp4"""
+    if not (key or "").strip():
+        return None
+    try:
+        r = requests.post(
+            "https://open.bigmodel.cn/api/paas/v4/videos/generations",
+            headers={"Authorization": "Bearer " + key},
+            json={"model": CV_MODEL,
+                  "prompt": prompt[:800],
+                  "quality": "speed",
+                  "with_audio": False,
+                  "size": "1080x1920",
+                  "fps": 30,
+                  "duration": 10},
+            timeout=60)
+        data = r.json()
+        task_id = data.get("id") or ""
+        if not task_id:
+            log("   [AI视频] 提交失败: " + r.text[:100])
+            return None
+        for _ in range(60):
+            time.sleep(10)
+            q = requests.get(
+                "https://open.bigmodel.cn/api/paas/v4/async-result/" + task_id,
+                headers={"Authorization": "Bearer " + key}, timeout=60)
+            qd = q.json()
+            st = str(qd.get("task_status") or "")
+            if st == "SUCCESS":
+                vr = qd.get("video_result") or []
+                u = (vr[0].get("url") if vr else "") or ""
+                if not u:
+                    return None
+                cr = requests.get(u, timeout=180)
+                if len(cr.content) < 50000:
+                    return None
+                Path(path).write_bytes(cr.content)
+                return path
+            if st == "FAIL":
+                log("   [AI视频] 该镜头生成失败, 退回静态画面")
+                return None
+        log("   [AI视频] 等待超时, 该镜头退回静态画面")
+        return None
+    except Exception as e:
+        log("   [AI视频] 异常, 该镜头退回静态画面: " + str(e)[:70])
+        return None
+
+
 def fallback_image(path):
     """啥图都没有时的最后兜底: 深色渐变底图(不报错不中断)"""
     from PIL import Image, ImageDraw
@@ -358,26 +409,26 @@ def fallback_image(path):
     return path
 
 
-def make_images(cfg, day_dir, prompts, article_imgs):
-    """AI生图优先, 不够用拿原文图凑, 再不够用深色底图兜底, 保证凑够 N_IMAGES 张"""
+def make_visuals(cfg, day_dir, shots, article_imgs):
+    """每个镜头两样都备: 静图(快, 兜底保证) + AI动态视频段(慢, 效果好)
+    返回 (stills, clips) 两个列表, clips里拿不到的位置是None"""
     key = cfg.get("ai_api_key") or ""
-    paths = []
-    for i, pr in enumerate(prompts[:N_IMAGES]):
-        p = ai_image_gen(key, pr, day_dir / ("img_" + str(i).zfill(2) + ".png"))
-        if p:
-            paths.append(p)
-            log("  AI配图 " + str(len(paths)) + "/" + str(N_IMAGES) + " 就绪")
-    k = 0
-    while len(paths) < N_IMAGES and k < len(article_imgs):
-        p = download_image(article_imgs[k], day_dir / ("src_" + str(len(paths)).zfill(2) + ".png"))
-        k += 1
-        if p:
-            paths.append(p)
-            log("  原文配图补位 " + str(len(paths)) + "/" + str(N_IMAGES))
-    while len(paths) < N_IMAGES:
-        paths.append(fallback_image(day_dir / ("fb_" + str(len(paths)).zfill(2) + ".png")))
-        log("  深色底图兜底 " + str(len(paths)) + "/" + str(N_IMAGES))
-    return paths[:N_IMAGES]
+    stills, clips = [], []
+    for i, sp in enumerate(shots[:N_SHOTS]):
+        still = ai_image_gen(key, sp, day_dir / ("img_" + str(i).zfill(2) + ".png"))
+        if not still and i < len(article_imgs):
+            still = download_image(article_imgs[i], day_dir / ("src_" + str(i).zfill(2) + ".png"))
+        if not still:
+            still = fallback_image(day_dir / ("fb_" + str(i).zfill(2) + ".png"))
+        stills.append(still)
+        log("  镜头" + str(i + 1) + "/" + str(N_SHOTS) + " 静图就绪, 生成动态画面中(每镜头最长等10分钟)...")
+        clip = cogvideo_gen(key, sp, day_dir / ("clip_" + str(i).zfill(2) + ".mp4"))
+        clips.append(clip)
+        if clip:
+            log("  镜头" + str(i + 1) + " 动态画面OK")
+    while len(stills) < N_SHOTS:
+        stills.append(fallback_image(day_dir / ("fb2_" + str(len(stills)).zfill(2) + ".png")))
+    return stills[:N_SHOTS], clips[:N_SHOTS]
 
 
 # --------------------------------------------------------------------------
@@ -500,31 +551,54 @@ def ff_esc_path(p):
     return str(p).replace(BS, "/").replace(":", BS + ":")
 
 
-def build_video(image_paths, total, day_dir):
-    """每个画面一段, 段时长 = 解说总长 / 段数, 画面缓慢放大(Ken Burns)"""
+def build_video(stills, clips, total, day_dir):
+    """每个镜头一段, 段时长 = 解说总长 / 段数;
+    有AI动态视频段就用视频段(不够长自动循环), 没有就用静图缓慢放大(Ken Burns)"""
     import imageio_ffmpeg
     ff = imageio_ffmpeg.get_ffmpeg_exe()
-    n = len(image_paths)
+    n = len(stills)
     each = max(3.0, total / float(n) + 0.6)
     each = min(each, 25.0)
+    vf2 = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
+           "crop=" + str(W) + ":" + str(H) + ",setsar=1")
     segs = []
-    for i, img in enumerate(image_paths):
-        # 均匀循环使用画面, 张数不够时同一张图会用两次但错开裁切
-        src = image_paths[i % len(image_paths)]
+    for i in range(n):
         seg = day_dir / ("seg_" + str(i).zfill(2) + ".mp4")
+
+        def _enc(inp, loop_input, vf, extra_pre):
+            args = [ff, "-y", "-loglevel", "error"] + extra_pre
+            args += ["-t", str(round(each, 2)), "-i", str(inp)]
+            if loop_input:
+                args = [ff, "-y", "-loglevel", "error", "-stream_loop", "-1"]
+                args += ["-t", str(round(each, 2)), "-i", str(inp)]
+            args += ["-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)]
+            subprocess.run(args, check=False)
+            return seg.exists() and seg.stat().st_size > 10000
+
+        # 优先AI动态视频段: 不够长就循环播放补足
+        clip = clips[i] if i < len(clips) else None
+        if clip and _enc(clip, True, vf2 + ",fps=" + str(FPS), []):
+            segs.append(seg)
+            continue
+        # 静图缓慢放大兜底
+        src = stills[i % len(stills)]
         zoom = ("zoompan=z='min(zoom+0.0012,1.12)':d=1:"
                 "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                 "s=" + str(W) + "x" + str(H) + ":fps=" + str(FPS))
         vf = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
               "crop=" + str(W) + ":" + str(H) + "," + zoom + ",setsar=1")
-        subprocess.run([ff, "-y", "-loglevel", "error",
-                        "-loop", "1", "-t", str(round(each, 2)), "-i", str(src),
-                        "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
-                        "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)],
-                       check=False)
-        if seg.exists() and seg.stat().st_size > 10000:
+        if _enc(src, False, vf, ["-loop", "1"]):
             segs.append(seg)
-        else:
+            continue
+        # 不放大直接缩放, 再不行用底图兜底
+        if _enc(src, False, vf2, ["-loop", "1"]):
+            segs.append(seg)
+            continue
+        log("   画面段" + str(i) + "失败, 用底图兜底")
+        fb = fallback_image(day_dir / ("re_fb_" + str(i) + ".png"))
+        if _enc(fb, False, vf2, ["-loop", "1"]):
+            segs.append(seg)
             # 画面段失败: 不放大直接缩放, 再不行用底图兜底
             vf2 = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
                    "crop=" + str(W) + ":" + str(H) + ",setsar=1")
@@ -642,7 +716,7 @@ def run_video():
             ], temperature=0.7, max_tokens=3000)
             data = parse_json_block(out)
             lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
-            ipr = [str(x).strip() for x in (data.get("image_prompts") or []) if str(x).strip()]
+            ipr = [str(x).strip() for x in (data.get("shots") or []) if str(x).strip()]
             vtitle = str(data.get("title", "")).strip()
             if len(lines) >= 5 and ipr:
                 data["lines"], data["image_prompts"] = lines, ipr
@@ -657,9 +731,9 @@ def run_video():
     lines = data["lines"][:14]
     vtitle = data["title"]
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
-    # ---- 配图 ----
-    log("[画面] 生成/收集 " + str(N_IMAGES) + " 张配图...")
-    image_paths = make_images(cfg, day_dir, data["image_prompts"], imgs)
+    # ---- 画面 ----
+    log("[画面] " + str(N_SHOTS) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
+    image_paths, clips = make_visuals(cfg, day_dir, data["shots"], imgs)
     # ---- 配音 ----
     log("[配音] edge-tts 逐句合成...")
     tts_items = tts_all(lines, day_dir)
@@ -670,7 +744,7 @@ def run_video():
     subs, cues = make_subs(tts_items, day_dir)
     # ---- 合成 ----
     log("[合成] 竖屏画面逐段生成...")
-    base = build_video(image_paths, total, day_dir)
+    base = build_video(image_paths, clips, total, day_dir)
     out_name = "猎奇_" + clean_name(vtitle) + ".mp4"
     final = final_mix(base, narration, cues, day_dir, out_name)
     # ---- 解说稿存档 ----
