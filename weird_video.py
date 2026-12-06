@@ -1646,6 +1646,13 @@ def run_video(mode="weird"):
     lines = data["lines"]
     say = data["say"]
     vtitle = data["title"]
+    if is_news and len(say) < 26:
+        # 兜底: 结尾必须有引导关注, AI忘写了就自动补一句(插在互动提问前面)
+        tail_txt = "".join(str(x[1]) for x in say[-2:])
+        if ("关注" not in tail_txt) and ("關注" not in tail_txt):
+            say.insert(len(say) - 1, (VOICE_N, "这事后续肯定还有变化, 点个关注盯住。"))
+            lines = [str(x[1]) for x in say]
+            log("[AI] 结尾没写引导关注, 已自动补上")
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
     log("[画面] " + str(min(N_SHOTS, len(data["shots"]))) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
