@@ -915,6 +915,41 @@ def build_video(stills, clips, total, day_dir):
     return base
 
 
+def ensure_small(out, limit_mb=22):
+    """成品超过22MB就自动压小(画质基本无感, 抖音 anyway 会再压一遍)"""
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    limit = limit_mb * 1024 * 1024
+    try:
+        if out.stat().st_size <= limit:
+            return out
+        log("[压缩] 成品" + str(round(out.stat().st_size / 1048576, 1)) + "MB超过"
+            + str(limit_mb) + "MB, 自动压小...")
+        tmp = out.with_suffix(".small.mp4")
+        combos = [(None, "23"), (None, "26"), ("scale=810:1440", "26"),
+                  ("scale=810:1440", "29")]
+        for vf, crf in combos:
+            try:
+                args = [ff, "-y", "-loglevel", "error", "-i", str(out)]
+                if vf:
+                    args += ["-vf", vf]
+                args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf,
+                         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+                         str(tmp)]
+                subprocess.run(args, check=True)
+            except Exception:
+                continue
+            if tmp.exists() and tmp.stat().st_size <= limit:
+                break
+        if tmp.exists():
+            out.unlink()
+            tmp.replace(out)
+            log("[压缩] 完成: " + str(round(out.stat().st_size / 1048576, 1)) + "MB")
+    except Exception as e:
+        log("[压缩] 出小问题(不影响成品): " + str(e)[:60])
+    return out
+
+
 def final_mix(base, narration, cues, day_dir, out_name):
     import imageio_ffmpeg
     ff = imageio_ffmpeg.get_ffmpeg_exe()
@@ -953,7 +988,7 @@ def final_mix(base, narration, cues, day_dir, out_name):
         subprocess.run(args, check=True, cwd=str(day_dir))
     if not out.exists() or out.stat().st_size < 100000:
         raise RuntimeError("合成失败, 最终文件过小或不存在")
-    return out
+    return ensure_small(out)
 
 
 # --------------------------------------------------------------------------
