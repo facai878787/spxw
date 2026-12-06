@@ -1308,6 +1308,13 @@ def run_video(mode="weird"):
     out_root = OUT_NEWS_ROOT if is_news else OUT_ROOT
     cfg = load_json(CFG_PATH, {})
     seen = load_json(SEEN_PATH, {})
+    # 启动自检: 密钥读没读到当场说明白, 不用到出片统计才发现
+    if str(cfg.get("pixabay_api_key") or "").strip():
+        log("[实拍] Pixabay密钥: 已配置")
+    else:
+        log('[实拍] Pixabay密钥: 未检测到! 实拍画面全走AI(想要真人实拍, 把密钥填进')
+        log('       D:/autotrade/news_config.json, 加一行: ' + chr(34) + 'pixabay_api_key'
+            + chr(34) + ': ' + chr(34) + '你的密钥' + chr(34) + ',)')
     log("=" * 56)
     if is_news:
         log(" 新闻大事件讲解视频 (抓热闻 -> AI双主播解说词 -> 配图配音 -> 竖屏成品)")
@@ -1316,14 +1323,18 @@ def run_video(mode="weird"):
     log("=" * 56)
     if is_news:
         items = collect_news_items()
-        items = [it for it in items if seen_key(it["link"]) not in seen]
+        # 双保险去重: 链接记过账的、标题记过账的都跳过(同一篇新闻换链接也不会重做)
+        items = [it for it in items if seen_key(it["link"]) not in seen
+                 and seen_key(it["title"]) not in seen]
         items.sort(key=lambda x: -int(x.get("heat", 0)))   # 热度词命中最多的优先
         if not items:
             log("最近" + str(NEWS_FRESH_HOURS) + "小时没有没做过的大新闻, 稍后再跑")
             return None
     else:
         items = collect_items()
-        items = [it for it in items if seen_key(it["link"]) not in seen]
+        # 双保险去重: 链接+标题都查账
+        items = [it for it in items if seen_key(it["link"]) not in seen
+                 and seen_key(it["title"]) not in seen]
         if not items:
             log("最近" + str(FRESH_HOURS) + "小时没有没做过的猎奇新闻, 稍后再跑")
             return None
@@ -1455,6 +1466,7 @@ def run_video(mode="weird"):
         + ", AI动态 " + str(n_dyn) + "/" + str(N_SHOTS)
         + ", 其余AI静图/兜底" + tip)
     seen[seen_key(picked["link"])] = int(time.time())
+    seen[seen_key(picked["title"])] = int(time.time())   # 标题也记账, 防止同一篇换链接被重做
     save_json(SEEN_PATH, seen)
     log("")
     log("✔ 成品已保存: " + str(final))
