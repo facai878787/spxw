@@ -809,6 +809,7 @@ def final_mix(base, narration, cues, day_dir, out_name):
             parts.append("drawtext=fontfile=" + q + ffesc + q
                          + ":textfile=" + q + tf + q
                          + ":fontcolor=white:borderw=3:bordercolor=black"
+                         + ":expansion=none"
                          + ":fontsize=54:x=(w-text_w)/2:y=h-th-260"
                          + ":enable=" + q + "between(t," + str(t0) + "," + str(t1) + ")" + q)
         vf = ",".join(parts)
@@ -820,7 +821,15 @@ def final_mix(base, narration, cues, day_dir, out_name):
         args += ["-vf", vf]
     args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
              "-c:a", "aac", "-b:a", "128k", "-shortest", str(out)]
-    subprocess.run(args, check=True, cwd=str(day_dir))
+    try:
+        subprocess.run(args, check=True, cwd=str(day_dir))
+    except Exception as e:
+        # 字幕烧录万一失败(字幕文本里有奇怪符号等), 降级成无字幕版本, 保住整支视频
+        log("[提醒] 烧字幕失败(" + str(e)[:60] + "), 自动改成无字幕版本继续出片")
+        args = [ff, "-y", "-loglevel", "error", "-i", str(base), "-i", str(narration)]
+        args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                 "-c:a", "aac", "-b:a", "128k", "-shortest", str(out)]
+        subprocess.run(args, check=True, cwd=str(day_dir))
     if not out.exists() or out.stat().st_size < 100000:
         raise RuntimeError("合成失败, 最终文件过小或不存在")
     return out
