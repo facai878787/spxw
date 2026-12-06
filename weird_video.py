@@ -276,7 +276,7 @@ def collect_items():
 
 
 def fetch_article(url):
-    """抓原文正文 + 页面里的候选配图(兜底用)"""
+    """抓原文正文 + 页面里的候选配图(兜底用) + 页面里的事件视频直链(真实现场画面)"""
     r = requests.get(url, headers=BROWSER_HEADERS, timeout=30)
     if r.status_code != 200:
         raise RuntimeError("原文页 HTTP " + str(r.status_code))
@@ -293,7 +293,24 @@ def fetch_article(url):
         u = img.get("src") or img.get("data-src")
         if u and u.startswith("http") and u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
             imgs.append(u)
-    return txt, imgs[:6]
+    # 事件视频直链: og:video / <video><source>, 只要mp4直链(很多新闻站有), m3u8流不要
+    vids = []
+    for m in soup.find_all("meta", attrs={"property": ["og:video:secure_url", "og:video:url", "og:video"]}):
+        if m.get("content"):
+            vids.append(m.get("content"))
+    for v in soup.find_all("video"):
+        if v.get("src"):
+            vids.append(v.get("src"))
+        for s in v.find_all("source"):
+            if s.get("src"):
+                vids.append(s.get("src"))
+    vids = [u for u in vids if u and u.startswith("http")
+            and ".mp4" in u.lower() and ".m3u8" not in u.lower()]
+    out_v = []
+    for u in vids:
+        if u not in out_v:
+            out_v.append(u)
+    return txt, imgs[:6], out_v[:2]
 
 
 # --------------------------------------------------------------------------
@@ -655,16 +672,23 @@ def shot_queries(cfg, shots):
             {"role": "user", "content":
                 "镜头列表:" + chr(10).join(
                     str(i + 1) + ". " + str(s) for i, s in enumerate(shots))
-                + chr(10) + chr(10) + "只输出JSON, 格式: {queries: [英文搜索词1, 英文搜索词2, ...]}, "
-                "数量必须和镜头数一致, 例如: stock market trading floor, "
-                "bitcoin coins closeup, city night traffic, crowd walking street"},
-        ], temperature=0.3, max_tokens=800)
+                + chr(10) + chr(10) + "只输出JSON, 格式: {queries: [[镜头1搜索词A, 镜头1搜索词B], [镜头2搜索词A, 镜头2搜索词B], ...]}, "
+                "每个镜头给2个不同角度的搜索词(第一个搜不到还有备选), "
+                "子数组数量必须和镜头数一致, 例如: [[stock market trading floor, stock chart screen], "
+                "[bitcoin coins closeup, cryptocurrency mining], [city night traffic, urban skyline night]]"},
+        ], temperature=0.3, max_tokens=1200)
         data = parse_json_block(out)
-        qs = [str(x).strip() for x in (data.get("queries") or []) if str(x).strip()]
+        qs = []
+        for x in (data.get("queries") or []):
+            if isinstance(x, list):
+                pair = [str(i).strip() for i in x if str(i).strip()]
+                qs.append(pair or ["news city night"])
+            elif str(x).strip():
+                qs.append([str(x).strip()])
         if not qs:
             return []
         while len(qs) < len(shots):
-            qs.append("news city night")
+            qs.append(["news city night"])
         return qs[:len(shots)]
     except Exception as e:
         log("   [实拍素材] 搜索词翻译失败, 本轮不用实拍库: " + str(e)[:60])
@@ -731,7 +755,7 @@ def pixabay_find(key, query, path, cfg=None):
     try:
         r = requests.get(
             "https://pixabay.com/api/videos/",
-            params={"key": key, "q": query, "video_type": "vertical", "per_page": 20},
+            params={"key": key, "q": query, "video_type": "film", "per_page": 30},
             headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
         if r.status_code != 200:
             log("   [实拍素材] Pixabay搜索失败 HTTP " + str(r.status_code)
@@ -748,10 +772,11 @@ def pixabay_find(key, query, path, cfg=None):
                 f = vd.get(sz) or {}
                 w = int(f.get("width") or 0)
                 h = int(f.get("height") or 0)
-                if w >= 540 and h >= 900 and h > w and f.get("url"):
-                    cands.append((w, f.get("url")))
+                # 横竖屏都收(竖屏成品会自动裁9:16), 可用池子大好几倍
+                if w >= 540 and h >= 540 and f.get("url"):
+                    cands.append((min(w, h), f.get("url")))
         cands.sort(key=lambda x: -x[0])
-        for _, link in cands[:5]:
+        for _, link in cands[:6]:
             ir = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=180)
             if len(ir.content) > 200000:
                 Path(path).write_bytes(ir.content)
@@ -810,25 +835,85 @@ def pexels_find(key, query, path, cfg=None):
         return None
 
 
-def make_visuals(cfg, day_dir, shots, article_imgs):
+def fetch_event_clips(cfg, day_dir, ev_urls):
+    """下载原文页里的事件视频(mp4直链, 最多2个, 每个只拿前40MB), 拆成几段10秒片段;
+    这些是"真发生的现场画面", 优先于素材库; 失败返回[]"""
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    out = []
+    for vi, u in enumerate((ev_urls or [])[:2]):
+        try:
+            raw = day_dir / ("event_raw_" + str(vi) + ".mp4")
+            rr = requests.get(u, headers={"User-Agent": "Mozilla/5.0",
+                                          "Referer": u}, timeout=60, stream=True)
+            if rr.status_code != 200:
+                continue
+            n = 0
+            with open(raw, "wb") as f:
+                for chunk in rr.iter_content(65536):
+                    f.write(chunk)
+                    n += len(chunk)
+                    if n > 40 * 1024 * 1024:
+                        break
+            if not raw.exists() or raw.stat().st_size < 1000000:
+                continue
+            # 拆段: 每10秒一段, 最多4段
+            for si in range(4):
+                seg = day_dir / ("event_" + str(vi) + "_" + str(si) + ".mp4")
+                try:
+                    subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(si * 10),
+                                    "-t", "10", "-i", str(raw),
+                                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                                    "-an", "-r", str(FPS), str(seg)], check=True,
+                                   capture_output=True, timeout=120)
+                except Exception:
+                    continue
+                if seg.exists() and seg.stat().st_size > 200000:
+                    out.append(seg)
+            try:
+                raw.unlink()
+            except Exception:
+                pass
+            if out:
+                log("   [事件视频] 原文页里抓到真实现场视频, 已拆成" + str(len(out)) + "段真实画面")
+        except Exception as e:
+            log("   [事件视频] 原文视频抓不了(不影响出片): " + str(e)[:60])
+    return out
+
+
+def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
     """每个镜头优先级: Pexels真人实拍视频 -> 智谱AI动态段 -> AI静图 -> 原文图 -> 星空兜底
     返回 (stills, clips, srcs); 拿不到的位置clips是None, srcs标注来源"""
     key = cfg.get("ai_api_key") or ""
     pk = str(cfg.get("pixabay_api_key") or "").strip()
     pk2 = str(cfg.get("pexels_api_key") or "").strip()
     queries = shot_queries(cfg, shots) if (pk or pk2) else []
+    event_clips = fetch_event_clips(cfg, day_dir, article_vids)
     stills, clips, srcs = [], [], []
     for i, sp in enumerate(shots[:N_SHOTS]):
         clip = None
         src = ""
-        if pk and i < len(queries):
-            clip = pixabay_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
-            if clip:
-                src = "实拍"
+        # 最优先: 原文页里的真实现场事件视频(拆好的片段轮着用)
+        if event_clips:
+            clip = event_clips[i % len(event_clips)]
+            src = "实拍"
+        if pk and i < len(queries) and not clip:
+            for q in queries[i]:
+                clip = pixabay_find(pk, q, day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
+                if clip:
+                    src = "实拍"
+                    break
         if not clip and pk2 and i < len(queries):
-            clip = pexels_find(pk2, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
-            if clip:
-                src = "实拍"
+            for q in queries[i]:
+                clip = pexels_find(pk2, q, day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
+                if clip:
+                    src = "实拍"
+                    break
+        # AI画面降为最后兜底: 库里没搜到就复用本支已抓到的真实片段, 保证全片尽量都是真实画面
+        if not clip and any(clips):
+            have = [k for k in range(len(clips)) if clips[k]]
+            clip = clips[have[i % len(have)]]
+            src = "实拍"
         if not clip:
             clip = cogvideo_gen(key, sp, day_dir / ("clip_" + str(i).zfill(2) + ".mp4"))
             if clip:
@@ -843,7 +928,7 @@ def make_visuals(cfg, day_dir, shots, article_imgs):
         stills.append(still)
         clips.append(clip)
         srcs.append(src)
-        extra = ("  [搜索词: " + queries[i] + "]") if (pk and src == "实拍") else ""
+        extra = ("  [搜索词: " + "/".join(queries[i][:2]) + "]") if (queries and i < len(queries) and queries[i]) else ""
         log("  镜头" + str(i + 1) + "/" + str(N_SHOTS) + " [" + src + "]" + extra)
     while len(stills) < N_SHOTS:
         stills.append(fallback_image(day_dir / ("fb2_" + str(len(stills)).zfill(2) + ".png")))
@@ -1344,12 +1429,13 @@ def run_video(mode="weird"):
     picked = None
     text = ""
     imgs = []
+    ev_vids = []
     for it in items[:6]:
         try:
             log("[选材] " + it["title"][:70] + "  (" + it["src"] + ")")
-            t0, im0 = fetch_article(it["link"])
+            t0, im0, vid0 = fetch_article(it["link"])
             if len(t0) >= MIN_TEXT:
-                picked, text, imgs = it, t0, im0
+                picked, text, imgs, ev_vids = it, t0, im0, vid0
                 break
             log("   正文太短(" + str(len(t0)) + "字), 换下一篇")
         except Exception as e:
@@ -1416,7 +1502,7 @@ def run_video(mode="weird"):
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
     log("[画面] " + str(N_SHOTS) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
-    image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs)
+    image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs, ev_vids)
     # ---- 配音 ----
     log("[配音] edge-tts 逐句合成" + ("(男主播A+女主播B+旁白)..." if is_news else "..."))
     tts_items = tts_all(say, day_dir)
@@ -1428,8 +1514,9 @@ def run_video(mode="weird"):
     # ---- 合成 ----
     log("[合成] 竖屏画面逐段生成...")
     base = build_video(image_paths, clips, total, day_dir)
-    # ---- 双主播分屏(新闻模式): 男女主播说话时把演播室窗口叠到画面上方 ----
-    if is_news:
+    # ---- 双主播分屏(新闻模式): 默认关闭(观众反馈画面里放人物反而别扭),
+    # 想要的话在news_config.json加 "anchor_on": true 再开 ----
+    if is_news and str(cfg.get("anchor_on") or "").strip().lower() in ("1", "true", "yes", "on"):
         ranges_a = [(c[1], c[2]) for c in cues if c[3] == "A"]
         ranges_b = [(c[1], c[2]) for c in cues if c[3] == "B"]
         if ranges_a or ranges_b:
