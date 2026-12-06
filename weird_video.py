@@ -557,26 +557,105 @@ def fallback_image(path):
     return path
 
 
+def shot_queries(cfg, shots):
+    """把每个中文镜头描述翻译成Pexels可搜的英文实拍素材搜索词; 没配置/失败返回[]"""
+    if not str(cfg.get("pexels_api_key") or "").strip():
+        return []
+    try:
+        out = call_ai(cfg, [
+            {"role": "system", "content":
+                "你是视频素材库搜索助手。把每个中文镜头描述变成2-5个"
+                "英文单词的实拍素材搜索词(用于Pexels视频库), "
+                "搜索词要描述真实世界里会有的实拍画面。"
+                "只输出JSON, 不要多余文字。"},
+            {"role": "user", "content":
+                "镜头列表:" + chr(10).join(
+                    str(i + 1) + ". " + str(s) for i, s in enumerate(shots))
+                + chr(10) + chr(10) + "只输出JSON, 格式: {queries: [英文搜索词1, 英文搜索词2, ...]}, "
+                "数量必须和镜头数一致, 例如: stock market trading floor, "
+                "bitcoin coins closeup, city night traffic, crowd walking street"},
+        ], temperature=0.3, max_tokens=800)
+        data = parse_json_block(out)
+        qs = [str(x).strip() for x in (data.get("queries") or []) if str(x).strip()]
+        if not qs:
+            return []
+        while len(qs) < len(shots):
+            qs.append("news city night")
+        return qs[:len(shots)]
+    except Exception as e:
+        log("   [实拍素材] 搜索词翻译失败, 本轮不用实拍库: " + str(e)[:60])
+        return []
+
+
+def pexels_find(key, query, path):
+    """Pexels免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 失败返回None"""
+    try:
+        r = requests.get(
+            "https://api.pexels.com/videos/search",
+            params={"query": query, "orientation": "portrait", "per_page": 8},
+            headers={"Authorization": key}, timeout=30)
+        if r.status_code != 200:
+            log("   [实拍素材] 搜索失败 HTTP " + str(r.status_code)
+                + " (密钥不对或限流, 自动改用AI画面)")
+            return None
+        vids = r.json().get("videos") or []
+        random.shuffle(vids)
+        cands = []
+        for v in vids:
+            if int(v.get("duration") or 0) > 60:
+                continue
+            for f in (v.get("video_files") or []):
+                w = int(f.get("width") or 0)
+                h = int(f.get("height") or 0)
+                if w >= 540 and h >= 900 and h > w:
+                    cands.append((1 if f.get("quality") == "hd" else 0, w, f.get("link") or ""))
+        cands.sort(key=lambda x: (-x[0], -x[1]))
+        for _, _, link in cands[:3]:
+            ir = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=120)
+            if len(ir.content) > 200000:
+                Path(path).write_bytes(ir.content)
+                return path
+        return None
+    except Exception as e:
+        log("   [实拍素材] 下载失败: " + str(e)[:60])
+        return None
+
+
 def make_visuals(cfg, day_dir, shots, article_imgs):
-    """每个镜头两样都备: 静图(快, 兜底保证) + AI动态视频段(慢, 效果好)
-    返回 (stills, clips) 两个列表, clips里拿不到的位置是None"""
+    """每个镜头优先级: Pexels真人实拍视频 -> 智谱AI动态段 -> AI静图 -> 原文图 -> 星空兜底
+    返回 (stills, clips, srcs); 拿不到的位置clips是None, srcs标注来源"""
     key = cfg.get("ai_api_key") or ""
-    stills, clips = [], []
+    pk = str(cfg.get("pexels_api_key") or "").strip()
+    queries = shot_queries(cfg, shots) if pk else []
+    stills, clips, srcs = [], [], []
     for i, sp in enumerate(shots[:N_SHOTS]):
+        clip = None
+        src = ""
+        if pk and i < len(queries):
+            clip = pexels_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
+            if clip:
+                src = "实拍"
+        if not clip:
+            clip = cogvideo_gen(key, sp, day_dir / ("clip_" + str(i).zfill(2) + ".mp4"))
+            if clip:
+                src = "AI动态"
         still = ai_image_gen(key, sp, day_dir / ("img_" + str(i).zfill(2) + ".png"))
         if not still and i < len(article_imgs):
             still = download_image(article_imgs[i], day_dir / ("src_" + str(i).zfill(2) + ".png"))
         if not still:
             still = fallback_image(day_dir / ("fb_" + str(i).zfill(2) + ".png"))
+        if not src:
+            src = "AI静图"
         stills.append(still)
-        log("  镜头" + str(i + 1) + "/" + str(N_SHOTS) + " 静图就绪, 生成动态画面中(每镜头最长等10分钟)...")
-        clip = cogvideo_gen(key, sp, day_dir / ("clip_" + str(i).zfill(2) + ".mp4"))
         clips.append(clip)
-        if clip:
-            log("  镜头" + str(i + 1) + " 动态画面OK")
+        srcs.append(src)
+        extra = ("  [搜索词: " + queries[i] + "]") if (pk and src == "实拍") else ""
+        log("  镜头" + str(i + 1) + "/" + str(N_SHOTS) + " [" + src + "]" + extra)
     while len(stills) < N_SHOTS:
         stills.append(fallback_image(day_dir / ("fb2_" + str(len(stills)).zfill(2) + ".png")))
-    return stills[:N_SHOTS], clips[:N_SHOTS]
+        srcs.append("兜底")
+        clips.append(None)
+    return stills[:N_SHOTS], clips[:N_SHOTS], srcs[:N_SHOTS]
 
 
 # --------------------------------------------------------------------------
@@ -946,7 +1025,7 @@ def run_video(mode="weird"):
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
     log("[画面] " + str(N_SHOTS) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
-    image_paths, clips = make_visuals(cfg, day_dir, data["shots"], imgs)
+    image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs)
     # ---- 配音 ----
     log("[配音] edge-tts 逐句合成" + ("(男主播A+女主播B+旁白)..." if is_news else "..."))
     tts_items = tts_all(say, day_dir)
@@ -977,9 +1056,11 @@ def run_video(mode="weird"):
     (day_dir / (tag + "_" + clean_name(vtitle) + "_解说稿.txt")).write_text(
         chr(10).join(doc), encoding="utf-8")
     (day_dir / "subs.srt").write_text(subs.read_text(encoding="utf-8"), encoding="utf-8")
-    n_clip = sum(1 for c in clips if c)
-    log("画面统计: AI动态镜头 " + str(n_clip) + "/" + str(N_SHOTS)
-        + ", 其余用静图/星空兜底(动态镜头越多效果越好, 少的话多半是智谱限流, 过会儿再跑) ")
+    n_real = sum(1 for s in vsrc if s == "实拍")
+    n_dyn = sum(1 for s in vsrc if s == "AI动态")
+    log("画面统计: 真人实拍 " + str(n_real) + "/" + str(N_SHOTS)
+        + ", AI动态 " + str(n_dyn) + "/" + str(N_SHOTS)
+        + ", 其余AI静图/兜底(实拍越多越真实; 想要更多实拍就去Pexels申请免费密钥填进news_config.json)")
     seen[seen_key(picked["link"])] = int(time.time())
     save_json(SEEN_PATH, seen)
     log("")
