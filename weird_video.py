@@ -46,6 +46,7 @@ OUT_ROOT = Path("D:/视频简报/猎奇视频")
 VOICE = "zh-CN-YunxiNeural"
 VOICE_A = "zh-CN-YunxiNeural"      # 男主播
 VOICE_B = "zh-CN-XiaoxiaoNeural"   # 女主播
+VOICE_N = "zh-CN-YunjianNeural"    # 旁白拆解(独立音色, 浑厚纪录片解说感; 必须和主播音色不同, 分屏靠音色区分说话人)
 VOICES = {"A": VOICE_A, "B": VOICE_B}
 # 语 气 冲 击 感: 语速加快+音调略抬, edge-tts听起来会像主播带情绪在讲, 而不是念稿
 TTS_RATE = "+12%"     # 语速(+12%快一点, 像解说节奏, 太快可改成+6%)
@@ -746,7 +747,9 @@ def tts_all(say, day_dir):
             continue
         subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(mp3),
                         "-ar", "16000", "-ac", "1", str(wav)], check=True)
-        items.append((s, wav_dur(wav), wav))
+        # 第4个元素=说话人身份: A=男主播 B=女主播 其余=旁白(供分屏画面用)
+        sp = "A" if vo == VOICE_A else ("B" if vo == VOICE_B else "旁白")
+        items.append((s, wav_dur(wav), wav, sp))
     if not items:
         raise RuntimeError("一句配音都没成功")
     return items
@@ -761,7 +764,8 @@ def concat_wavs(items, day_dir):
     w.setframerate(16000)
     gap = bytes(4800)
     first = True
-    for s, d, p in items:
+    for it in items:
+        p = it[2]
         r = wave.open(str(p))
         w.writeframes(r.readframes(r.getnframes()))
         r.close()
@@ -780,19 +784,39 @@ def srt_time(sec):
     return str(h).zfill(2) + ":" + str(m).zfill(2) + ":" + str(s).zfill(2) + "," + str(ms).zfill(3)
 
 
+def wrap_caption(s, width=15):
+    """字幕自动换行: 一行最多width个字, 超了就在标点处折行(没有标点就硬折), 防止一句话超出屏幕"""
+    s = str(s).strip()
+    if len(s) <= width:
+        return s
+    out = []
+    cur = ""
+    for ch in s:
+        cur += ch
+        if len(cur) >= width or (len(cur) >= width - 5 and ch in '，。！？、；：,.!?;:'):
+            out.append(cur)
+            cur = ""
+    if cur:
+        out.append(cur)
+    return chr(10).join(out)
+
+
 def make_subs(items, day_dir):
     lines = []
     cues = []
     t = 0.35
-    for i, (s, d, p) in enumerate(items):
+    for i, it in enumerate(items):
+        s, d, p = it[0], it[1], it[2]
+        sp = it[3] if len(it) > 3 else "旁白"
         end = t + d
+        wrapped = wrap_caption(s)
         lines.append(str(i + 1))
         lines.append(srt_time(t) + " --> " + srt_time(end))
-        lines.append(s)
+        lines.append(wrapped)
         lines.append("")
         tf = day_dir / ("cap_" + str(i).zfill(3) + ".txt")
-        tf.write_text(s, encoding="utf-8")
-        cues.append((tf.name, round(t, 2), round(end, 2)))
+        tf.write_text(wrapped, encoding="utf-8")
+        cues.append((tf.name, round(t, 2), round(end, 2), sp))
         t = end + 0.3
     p = day_dir / "subs.srt"
     p.write_text(chr(10).join(lines), encoding="utf-8")
@@ -821,6 +845,104 @@ def find_fontfile():
 # --------------------------------------------------------------------------
 def ff_esc_path(p):
     return str(p).replace(BS, "/").replace(":", BS + ":")
+
+
+# --------------------------------------------------------------------------
+# 双主播演播室分屏 (新闻模式专用): 说话人是谁就把谁的画面叠加到上方, 旁白时全屏实拍
+# --------------------------------------------------------------------------
+ANCHOR_PROMPT = (
+    "电视新闻演播室双人播报场景: 一男一女两位新闻主播并肩坐在主播台后面对镜头, "
+    "画面左边是深蓝色西装短发男主播, 画面右边是米白色正装齐肩发女主播, "
+    "两人都是上半身入镜, 表情专业自然, 背景是真实新闻演播室有大屏幕和灯光, "
+    "真人实拍质感, 画面里绝对不出现任何文字字母数字或AI字样, 无水印无边框")
+
+
+def ensure_anchors(cfg):
+    """生成(或复用缓存)男女主播形象: 一张双人图左右裁开; 失败返回None"""
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    adir = BASE / "anchors"
+    try:
+        adir.mkdir(exist_ok=True)
+    except Exception:
+        return None
+    pa = adir / "anchor_a.jpg"
+    pb = adir / "anchor_b.jpg"
+    if pa.exists() and pb.exists():
+        return (pa, pb)
+    duo = adir / "duo.jpg"
+    if not duo.exists():
+        got = ai_image_gen(str(cfg.get("ai_api_key") or ""), ANCHOR_PROMPT, duo, tries=3)
+        if not got:
+            return None
+    try:
+        im = Image.open(duo).convert("RGB")
+        w, h = im.size
+        im.crop((0, 0, int(w * 0.54), h)).save(pa, quality=92)
+        im.crop((int(w * 0.46), 0, w, h)).save(pb, quality=92)
+        return (pa, pb)
+    except Exception as e:
+        log("   [主播] 主播图裁剪失败: " + str(e)[:60])
+        return None
+
+
+def anchor_window_clip(img, total, day_dir, tag):
+    """把主播形象做成缓慢推近的动态窗口视频(1080x660), 放在画面上方, 看着不像死图"""
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    seg = day_dir / (tag + ".mp4")
+    vf = ("scale=1080:660:force_original_aspect_ratio=increase,"
+          "crop=1080:660,"
+          "zoompan=z='min(zoom+0.0004,1.10)':d=1:"
+          "x='iw/2-(iw/zoom/2)':y='max(0,ih/3-(ih/zoom/3))':"
+          "s=1080x660:fps=" + str(FPS) + ",setsar=1")
+    try:
+        subprocess.run([ff, "-y", "-loglevel", "error", "-loop", "1",
+                        "-t", str(round(total + 1.0, 2)), "-i", str(img),
+                        "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)],
+                       check=True)
+        if seg.exists() and seg.stat().st_size > 10000:
+            return seg
+    except Exception as e:
+        log("   [主播] 主播窗口合成失败: " + str(e)[:60])
+    return None
+
+
+def apply_anchors(cfg, base, ranges_a, ranges_b, total, day_dir):
+    """男主播说话时叠男主播窗口, 女主播说话时叠女主播窗口, 旁白时全屏实拍画面"""
+    imgs = ensure_anchors(cfg)
+    if not imgs:
+        log("[主播] 主播形象没生成成功(生图失败/没填ai_api_key), 这版用纯画面")
+        return base
+    aclip = anchor_window_clip(imgs[0], total, day_dir, "awin_a")
+    bclip = anchor_window_clip(imgs[1], total, day_dir, "awin_b")
+    if not aclip or not bclip:
+        return base
+    log("   [主播] 男主播出现" + str(len(ranges_a)) + "段, 女主播出现" + str(len(ranges_b))
+        + "段, 其余时间全屏实拍画面")
+
+    def expr(rs):
+        return "+".join("between(t," + str(a) + "," + str(b) + ")" for a, b in rs) or "0"
+
+    fc = ("[1:v]format=yuv420p[wa];[2:v]format=yuv420p[wb];"
+          "[0:v][wa]overlay=0:0:enable='" + expr(ranges_a) + "'[v1];"
+          "[v1][wb]overlay=0:0:enable='" + expr(ranges_b) + "'[vout]")
+    newbase = day_dir / "base_aw.mp4"
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(base),
+                    "-i", str(aclip), "-i", str(bclip),
+                    "-filter_complex", fc, "-map", "[vout]", "-an",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                    "-pix_fmt", "yuv420p", "-t", str(round(total + 0.5, 2)),
+                    str(newbase)], check=False)
+    if newbase.exists() and newbase.stat().st_size > 100000:
+        return newbase
+    log("[主播] 主播分屏合成失败, 这版用纯画面")
+    return base
 
 
 def build_video(stills, clips, total, day_dir):
@@ -961,7 +1083,8 @@ def final_mix(base, narration, cues, day_dir, out_name):
         ffesc = ff_esc_path(fontfile)
         parts = []
         q = chr(39)
-        for tf, t0, t1 in cues:
+        for cue in cues:
+            tf, t0, t1 = cue[0], cue[1], cue[2]
             parts.append("drawtext=fontfile=" + q + ffesc + q
                          + ":textfile=" + q + tf + q
                          + ":fontcolor=white:borderw=3:bordercolor=black"
@@ -1075,7 +1198,8 @@ def run_video(mode="weird"):
                         sp = "旁白"
                         t = str(x).strip()
                     if t:
-                        say.append((VOICES.get(sp, VOICE), t))
+                        # 旁白用独立音色VOICE_N(不能和男主播共用, 否则分屏分不清谁在说话)
+                        say.append((VOICES.get(sp) or VOICE_N, t))
                 plain = [t for _, t in say]
                 if len(plain) >= 8 and ipr:
                     data["say"] = say[:26]
@@ -1114,6 +1238,16 @@ def run_video(mode="weird"):
     # ---- 合成 ----
     log("[合成] 竖屏画面逐段生成...")
     base = build_video(image_paths, clips, total, day_dir)
+    # ---- 双主播分屏(新闻模式): 男女主播说话时把演播室窗口叠到画面上方 ----
+    if is_news:
+        ranges_a = [(c[1], c[2]) for c in cues if c[3] == "A"]
+        ranges_b = [(c[1], c[2]) for c in cues if c[3] == "B"]
+        if ranges_a or ranges_b:
+            log("[主播] 双主播演播室分屏合成中(说话人出现/旁白时切全屏实拍)...")
+            try:
+                base = apply_anchors(cfg, base, ranges_a, ranges_b, total, day_dir)
+            except Exception as e:
+                log("[主播] 分屏出小问题, 用无主播版继续: " + str(e)[:60])
     out_name = tag + "_" + clean_name(vtitle) + ".mp4"
     final = final_mix(base, narration, cues, day_dir, out_name)
     # ---- 解说稿存档 ----
