@@ -8,8 +8,10 @@
        生成失败自动退回智谱CogView静态图+镜头运动兜底, 再不行深色底图 ->
      竖屏1080x1920逐段拼接 -> 烧录大字幕 -> 合成成品mp4
 
-运行: python weird_video.py          (出一支视频就退出)
-     python weird_video.py --loop   (循环, 每2小时自动出一支)
+运行: python weird_video.py          (猎奇解说: 出一支就退出)
+     python weird_video.py --news    (新闻大事件讲解: 双主播对话+原因拆解)
+     python weird_video.py --loop    (循环, 每2小时自动出一支)
+     两个模式可叠加: python weird_video.py --news --loop
 依赖: pip install requests feedparser beautifulsoup4 edge-tts imageio-ffmpeg pillow
 AI密钥: 自动读同目录 news_config.json 里的 ai_api_key(智谱) / ms_api_key(魔搭) / sf_api_key(硅基流动)
 成品保存在: D:/视频简报/猎奇视频/日期/猎奇_xxx.mp4 (附解说稿.txt)
@@ -42,6 +44,14 @@ CFG_PATH = BASE / "news_config.json"
 SEEN_PATH = BASE / "weird_seen.json"
 OUT_ROOT = Path("D:/视频简报/猎奇视频")
 VOICE = "zh-CN-YunxiNeural"
+VOICE_A = "zh-CN-YunxiNeural"      # 男主播
+VOICE_B = "zh-CN-XiaoxiaoNeural"   # 女主播
+VOICES = {"A": VOICE_A, "B": VOICE_B}
+# 语 气 冲 击 感: 语速加快+音调略抬, edge-tts听起来会像主播带情绪在讲, 而不是念稿
+TTS_RATE = "+12%"     # 语速(+12%快一点, 像解说节奏, 太快可改成+6%)
+TTS_PITCH = "+6Hz"    # 音调略抬高, 提气
+TTS_VOLUME = "+4%"    # 音量略大
+OUT_NEWS_ROOT = Path("D:/视频简报/新闻解说")
 W, H, FPS = 1080, 1920, 25
 N_SHOTS = 6           # 一支视频用几个镜头(每个镜头先出静图兜底, 再尝试AI视频段)
 CV_MODEL = "cogvideox-flash"   # 智谱免费视频生成模型(和CogView同一个key)
@@ -76,12 +86,71 @@ SKIP_WORDS = ["election", "president", "trump", "biden", "putin", "war",
               "military", "missile", "police shoot", "killed", "dead",
               "shooting", "attack", "gaza", "israel", "ukraine"]
 
+# ---- 新闻大事件讲解模式(--news)的选题源: 复用文章流水线验证过国内能连的源 ----
+NEWS_FEEDS = [
+    ("CNBC财经", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"),
+    ("BBC世界", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("AlJazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+    ("NPR世界", "https://feeds.npr.org/1004/rss.xml"),
+    ("DW世界", "https://rss.dw.com/rdf/rss-en-world"),
+]
+NEWS_FRESH_HOURS = 20
+NEWS_SKIP = ["horoscope", "quiz", "recipe", "obituary", " crossword", "puzzle"]
+# 热度词: 命中越多越优先做(大跌/暴涨/创纪录/紧急/警告/大规模这类有冲击力的)
+HEAT_WORDS = ["crash", "plunge", "plummet", "slump", "rout", "collapse", "surge",
+              "soar", "spike", "jump", "record", "historic", "biggest", "largest",
+              "first time", "emergency", "ban", "billion", "trillion", "million",
+              "warns", "crisis", "outage", "earthquake", "hurricane", "typhoon",
+              "wildfire", "flood", "strike", "protest", "stimulus", "rate cut",
+              "rate hike", "inflation", "bitcoin", "crypto", "opec", "oil price",
+              "gold", "breaking", "massive", "shut down", "recall", "shortage"]
+
+
+def heat_score(title):
+    s = str(title).lower()
+    return sum(2 for w in HEAT_WORDS if w in s)
+
+
+def collect_news_items():
+    now_ts = int(time.time())
+    import calendar
+    out = []
+    for name, url in NEWS_FEEDS:
+        try:
+            d = feedparser.parse(url)
+            n = 0
+            for e in d.entries:
+                link = getattr(e, "link", None)
+                title = (getattr(e, "title", "") or "").strip()
+                if not link or not title:
+                    continue
+                low = title.lower()
+                if any(w in low for w in NEWS_SKIP):
+                    continue
+                ts = 0
+                for attr in ("published_parsed", "updated_parsed"):
+                    st = getattr(e, attr, None)
+                    if st:
+                        ts = calendar.timegm(st)
+                        break
+                if ts and now_ts - ts > NEWS_FRESH_HOURS * 3600 + 900:
+                    continue
+                out.append({"title": title, "link": link, "ts": ts,
+                            "src": name, "heat": heat_score(title)})
+                n += 1
+            log("[源] " + name + ": 抓到 " + str(n) + " 条新闻")
+        except Exception as e:
+            log("[源] " + name + " 抓取失败: " + str(e)[:80])
+    return out
+
 VID_SYSTEM = (
     "你是抖音百万播放的悬疑解说号主播, 专门讲国外猎奇新闻(外星人/未解之谜/离奇事件)。"
     "给你一篇外文新闻原文素材, 把它写成一条60-90秒的悬疑解说短视频文案。"
+    "语气铁律(最高优先级): 这是配音稿, 念出来必须有冲击感, 绝对不许平稳叙述腔。 "
+    "每一句都要短促有力, 大量使用反问(不是吗/对吧/你敢信)和惊叹句, 关键转折用'但是/结果/没想到/更离谱的是'开头; "
+    "开场第一句必须像炸雷, 直接把最猛的事实砸出来; 句子像钉子一样一句一个信息点, 拒绝任何铺垫和绕弯。"
     "铁律: 只用素材里的事实, 素材没有的不编造; 不确定的说法用'据说/目击者称/有研究者认为'弱化; "
     "不许出现'震惊/惊呆/速看'等夸张词; 涉政治军事的话一律不写。"
-    "解说词全程大白话, 像跟朋友讲八卦一样, 一句一停, 每句都要勾着人往下一句看。"
 )
 
 VID_USER_TMPL = """
@@ -99,6 +168,46 @@ VID_USER_TMPL = """
 
 要求: lines里的短句连起来念就是完整解说词, 要有起承转合: 钩子开场 -> 事件经过 -> 细节展开 -> 转折悬念 -> 留给观众的互动提问。
 shots是拍视频用的分镜头, 要跟解说内容对得上且按解说顺序排: 比如讲到目击就描述夜空里移动的光点, 讲到考古就描述发掘现场扫过的镜头, 每个镜头都要有动感(东西在动/镜头在动)。
+"""
+
+
+# ---- 新闻大事件讲解模式(--news)专用提示词: 双主播对话开场 + 旁白拆解 ----
+NEWS_SYSTEM = (
+    "你是抖音头部新闻解读号的主播团队写手, 擅长把刚发生的国内外大事件讲成有冲击力的解说视频。"
+    "你会收到一篇英文新闻原文素材, 把它写成一条90-150秒的新闻大事件解说视频口播稿。"
+    "语气铁律(最高优先级): 这是配音稿, 念出来必须有冲击感, 绝对不许新闻联播式平稳腔。 "
+    "开头对话要像两个主播在演播室里炸场: 句子短促, 带着互相追问和惊叹(真的假的/你没听错/这数字没标错吧); "
+    "旁白拆解部分同样短句为主, 大量反问(为什么会这样/意味着什么), 转折用'但是/结果/更劲爆的是'; "
+    "数字要说得掷地有声, 关键数字单独成句砸出来。"
+    "铁律: 只用素材里的事实, 素材没有的不编造; 数字必须来自素材; "
+    "别人的观点要带'据报道/分析认为/专家表示'这类归属; "
+    "全程禁止任何投资建议(不许说应该买入/卖出/抄底/赶紧抛); 涉军事冲突只陈述事实不站队不猜测。"
+)
+
+NEWS_USER_TMPL = """
+新闻标题: {title}
+
+正文素材:
+{body}
+
+请严格输出JSON(不要多余文字), 格式:
+{{
+  "title": "视频标题, 22-32个字, 悬念钩子风, 不用震惊体, 不带序号",
+  "lines": [
+    {{"s": "A", "t": "男主播钩子开场, 直接抛出素材里最炸的一个事实或数字"}},
+    {{"s": "B", "t": "女主播接话, 补上关键的时间地点或第二个硬细节"}},
+    {{"s": "A", "t": "男主播追问式悬念, 引出后面拆解"}},
+    {{"s": "旁白", "t": "从这里开始进入正片拆解"}}
+  ],
+  "shots": ["动态镜头描述", "动态镜头描述", "(一共写6个, 每个不超过45个字的中文镜头描述, 描述一个会动的画面+镜头怎么动, 按解说顺序排, 主体清晰, 强光影对比, 禁止一片漆黑, 画面里绝不出现文字字母数字)"]
+}}
+
+lines要求(最重要):
+- 一共写16-24句, 每句t不超过30个字;
+- 开头A和B对话4-6句, 像两个主播搭档炸场搭话, 把'发生了什么'用最猛的数字和事实砸出来, A负责逼问(这是真的吗/你没看错吧), B负责给出劲爆答案, 对话要像真人接话不许客套;
+- 对话之后全部用"旁白"(s填旁白)详细拆解: 事件经过 -> 为什么会发生(原因拆解是重头戏, 至少6句) -> 影响到谁 -> 后续应该盯什么;
+- 最后一句旁白向观众提问互动;
+- 所有数字/人名/机构名必须来自素材, 素材没有的推测一律用'分析认为/据说'弱化。
 """
 
 
@@ -467,11 +576,13 @@ def make_visuals(cfg, day_dir, shots, article_imgs):
 # --------------------------------------------------------------------------
 # 配音 + 字幕 (照搬vid_news的成熟做法)
 # --------------------------------------------------------------------------
-def synth(text, path):
+def synth(text, path, voice=None):
     import edge_tts
 
     async def go():
-        c = edge_tts.Communicate(text, VOICE)
+        c = edge_tts.Communicate(text, voice or VOICE,
+                                 rate=TTS_RATE, pitch=TTS_PITCH,
+                                 volume=TTS_VOLUME)
         await c.save(str(path))
 
     asyncio.run(go())
@@ -486,17 +597,18 @@ def wav_dur(p):
     return n / float(rate)
 
 
-def tts_all(lines, day_dir):
+def tts_all(say, day_dir):
+    # say = [(voice, text), ...]  奇葩模式单主播, 新闻模式双主播(男A/女B/旁白)
     import imageio_ffmpeg
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     items = []
-    for i, s in enumerate(lines):
+    for i, (vo, s) in enumerate(say):
         mp3 = day_dir / ("tts_" + str(i).zfill(3) + ".mp3")
         wav = day_dir / ("tts_" + str(i).zfill(3) + ".wav")
         ok = False
         for attempt in (1, 2):
             try:
-                synth(s, mp3)
+                synth(s, mp3, vo)
                 ok = True
                 break
             except Exception as e:
@@ -704,19 +816,34 @@ def clean_name(t):
     return (t[:22] or "猎奇") .replace(" ", "")
 
 
-def run_video():
+def run_video(mode="weird"):
+    # mode: "weird"=猎奇解说(单主播), "news"=新闻大事件讲解(双主播对话开场+旁白拆解)
+    is_news = (mode == "news")
+    tag = "新闻" if is_news else "猎奇"
+    out_root = OUT_NEWS_ROOT if is_news else OUT_ROOT
     cfg = load_json(CFG_PATH, {})
     seen = load_json(SEEN_PATH, {})
     log("=" * 56)
-    log(" 猎奇解说视频流水线 (抓新闻 -> AI解说词 -> 配图配音 -> 竖屏成品)")
+    if is_news:
+        log(" 新闻大事件讲解视频 (抓热闻 -> AI双主播解说词 -> 配图配音 -> 竖屏成品)")
+    else:
+        log(" 猎奇解说视频流水线 (抓新闻 -> AI解说词 -> 配图配音 -> 竖屏成品)")
     log("=" * 56)
-    items = collect_items()
-    items = [it for it in items if seen_key(it["link"]) not in seen]
-    if not items:
-        log("最近" + str(FRESH_HOURS) + "小时没有没做过的猎奇新闻, 稍后再跑")
-        return None
-    random.shuffle(items)
-    day_dir = OUT_ROOT / date.today().isoformat()
+    if is_news:
+        items = collect_news_items()
+        items = [it for it in items if seen_key(it["link"]) not in seen]
+        items.sort(key=lambda x: -int(x.get("heat", 0)))   # 热度词命中最多的优先
+        if not items:
+            log("最近" + str(NEWS_FRESH_HOURS) + "小时没有没做过的大新闻, 稍后再跑")
+            return None
+    else:
+        items = collect_items()
+        items = [it for it in items if seen_key(it["link"]) not in seen]
+        if not items:
+            log("最近" + str(FRESH_HOURS) + "小时没有没做过的猎奇新闻, 稍后再跑")
+            return None
+        random.shuffle(items)
+    day_dir = out_root / date.today().isoformat()
     day_dir.mkdir(parents=True, exist_ok=True)
     picked = None
     text = ""
@@ -738,23 +865,47 @@ def run_video():
         save_json(SEEN_PATH, seen)
         return None
     # ---- AI写解说词 ----
-    log("[AI] 正在写抖音悬疑解说词...")
+    sys_p = NEWS_SYSTEM if is_news else VID_SYSTEM
+    usr_p = NEWS_USER_TMPL if is_news else VID_USER_TMPL
+    log("[AI] 正在写" + ("双主播新闻讲解词..." if is_news else "抖音悬疑解说词..."))
     data = None
     last_err = None
     for attempt in range(3):
         try:
             out = call_ai(cfg, [
-                {"role": "system", "content": VID_SYSTEM},
-                {"role": "user", "content": VID_USER_TMPL.format(
+                {"role": "system", "content": sys_p},
+                {"role": "user", "content": usr_p.format(
                     title=picked["title"], body=text[:6000])},
             ], temperature=0.7, max_tokens=3000)
             data = parse_json_block(out)
-            lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
+            raw_lines = data.get("lines") or []
             ipr = [str(x).strip() for x in (data.get("shots") or []) if str(x).strip()]
             vtitle = str(data.get("title", "")).strip()
+            if is_news:
+                # 双主播格式: [{"s":"A"/"B"/"旁白","t":"句子"},...]
+                say = []
+                for x in raw_lines:
+                    if isinstance(x, dict):
+                        sp = str(x.get("s", "") or "旁白").strip()
+                        t = str(x.get("t", "") or "").strip()
+                    else:
+                        sp = "旁白"
+                        t = str(x).strip()
+                    if t:
+                        say.append((VOICES.get(sp, VOICE), t))
+                plain = [t for _, t in say]
+                if len(plain) >= 8 and ipr:
+                    data["say"] = say[:26]
+                    data["lines"] = plain[:26]
+                    data["image_prompts"] = ipr
+                    data["title"] = vtitle or picked["title"]
+                    break
+                raise ValueError("对话句数/画面描述数量不够")
+            lines = [str(x).strip() for x in raw_lines if str(x).strip()]
             if len(lines) >= 5 and ipr:
                 data["lines"], data["image_prompts"] = lines, ipr
                 data["title"] = vtitle or picked["title"]
+                data["say"] = [(VOICE, s) for s in lines]
                 break
             raise ValueError("解说词/画面描述数量不够")
         except Exception as e:
@@ -762,15 +913,16 @@ def run_video():
             log("   第" + str(attempt + 1) + "次解析失败: " + str(e)[:70])
     if not data or len(data.get("lines", [])) < 5:
         raise RuntimeError("AI解说词3次都没写好: " + str(last_err))
-    lines = data["lines"][:14]
+    lines = data["lines"]
+    say = data["say"]
     vtitle = data["title"]
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
     log("[画面] " + str(N_SHOTS) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
     image_paths, clips = make_visuals(cfg, day_dir, data["shots"], imgs)
     # ---- 配音 ----
-    log("[配音] edge-tts 逐句合成...")
-    tts_items = tts_all(lines, day_dir)
+    log("[配音] edge-tts 逐句合成" + ("(男主播A+女主播B+旁白)..." if is_news else "..."))
+    tts_items = tts_all(say, day_dir)
     narration = concat_wavs(tts_items, day_dir)
     total = wav_dur(narration)
     log("[配音] 解说总长 " + str(round(total, 1)) + " 秒")
@@ -779,13 +931,23 @@ def run_video():
     # ---- 合成 ----
     log("[合成] 竖屏画面逐段生成...")
     base = build_video(image_paths, clips, total, day_dir)
-    out_name = "猎奇_" + clean_name(vtitle) + ".mp4"
+    out_name = tag + "_" + clean_name(vtitle) + ".mp4"
     final = final_mix(base, narration, cues, day_dir, out_name)
     # ---- 解说稿存档 ----
     doc = ["标题: " + vtitle, "来源: " + picked["title"] + "  " + picked["link"], "",
            "解说词:"]
-    doc += [str(i + 1) + ". " + s for i, s in enumerate(lines)]
-    (day_dir / ("猎奇_" + clean_name(vtitle) + "_解说稿.txt")).write_text(
+    if is_news:
+        # 新闻模式带说话人标签, 方便你发布时写文案/置顶评论
+        for vo, s in say:
+            sp = "旁白"
+            for k, v in VOICES.items():
+                if v == vo:
+                    sp = k
+                    break
+            doc.append(sp + ": " + s)
+    else:
+        doc += [str(i + 1) + ". " + s for i, s in enumerate(lines)]
+    (day_dir / (tag + "_" + clean_name(vtitle) + "_解说稿.txt")).write_text(
         chr(10).join(doc), encoding="utf-8")
     (day_dir / "subs.srt").write_text(subs.read_text(encoding="utf-8"), encoding="utf-8")
     n_clip = sum(1 for c in clips if c)
@@ -800,11 +962,13 @@ def run_video():
 
 
 def main():
+    mode = "news" if "--news" in sys.argv else "weird"
     if "--loop" in sys.argv:
-        print("循环模式: 每 " + str(LOOP_MINUTES) + " 分钟出一支, Ctrl+C 退出")
+        mname = "新闻讲解" if mode == "news" else "猎奇解说"
+        print("循环模式(" + mname + "): 每 " + str(LOOP_MINUTES) + " 分钟出一支, Ctrl+C 退出")
         while True:
             try:
-                run_video()
+                run_video(mode)
             except KeyboardInterrupt:
                 print("已手动停止")
                 return
@@ -812,7 +976,7 @@ def main():
                 traceback.print_exc()
             time.sleep(LOOP_MINUTES * 60)
     else:
-        run_video()
+        run_video(mode)
 
 
 if __name__ == "__main__":
