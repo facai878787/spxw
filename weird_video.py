@@ -1,0 +1,708 @@
+# -*- coding: utf-8 -*-
+"""
+猎奇解说视频流水线(全自动成品竖屏视频)
+流程: 抓国外猎奇新闻RSS(CBS猎奇频道/Futurism/LiveScience/NYPost) ->
+     AI写成抖音悬疑解说词(标题+10-14句短句+5个画面描述) ->
+     智谱CogView生成配图(失败回落原文图/纯色底图) ->
+     edge-tts配音 -> 竖屏1080x1920逐段合成(画面缓慢放大) ->
+     烧录大字幕 -> 合成成品mp4
+
+运行: python weird_video.py          (出一支视频就退出)
+     python weird_video.py --loop   (循环, 每2小时自动出一支)
+依赖: pip install requests feedparser beautifulsoup4 edge-tts imageio-ffmpeg pillow
+AI密钥: 自动读同目录 news_config.json 里的 ai_api_key(智谱) / ms_api_key(魔搭) / sf_api_key(硅基流动)
+成品保存在: D:/视频简报/猎奇视频/日期/猎奇_xxx.mp4 (附解说稿.txt)
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+import traceback
+from datetime import date
+from pathlib import Path
+
+import requests
+import feedparser
+from bs4 import BeautifulSoup
+
+BS = chr(92)   # 反斜杠字符统一用它拼, 避免文件里出现字面反斜杠
+
+# --------------------------------------------------------------------------
+# 配置
+# --------------------------------------------------------------------------
+BASE = Path(__file__).resolve().parent
+CFG_PATH = BASE / "news_config.json"
+SEEN_PATH = BASE / "weird_seen.json"
+OUT_ROOT = Path("D:/视频简报/猎奇视频")
+VOICE = "zh-CN-YunxiNeural"
+W, H, FPS = 1080, 1920, 25
+N_IMAGES = 4          # 一支视频用几张画面
+MIN_TEXT = 300        # 原文正文少于这个字数就换下一篇
+FRESH_HOURS = 36      # 只抓最近36小时的猎奇新闻
+LOOP_MINUTES = 120
+
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+# 关键词过滤器: None=纯猎奇源不过滤; 列表=标题命中任意一个词才算猎奇
+FEEDS = [
+    ("CBS猎奇", "https://www.cbsnews.com/latest/rss/strange", None),
+    ("Futurism", "https://futurism.com/feed", None),
+    ("LiveScience", "https://www.livescience.com/feeds.xml",
+     ["mystery", "mysterious", "ancient", "unsolved", "baffled", "archaeolog",
+      "curse", "ghost", "alien", "ufo", "cryptid", "weird", "strange",
+      "secret", "hidden", "lost", "discovery", "legend"]),
+    ("NYPost", "https://nypost.com/feed/",
+     ["alien", "ufo", "mystery", "mysterious", "bizarre", "strange", "weird",
+      "creepy", "unsolved", "bigfoot", "ghost", "cryptid", "paranormal",
+      "unexplained", "haunted", "curse", "sighting", "baffl", "wild video",
+      "stranded", "missing"]),
+]
+
+# 标题里出现这些词的新闻直接不要(涉政涉军风险话题)
+SKIP_WORDS = ["election", "president", "trump", "biden", "putin", "war",
+              "military", "missile", "police shoot", "killed", "dead",
+              "shooting", "attack", "gaza", "israel", "ukraine"]
+
+VID_SYSTEM = (
+    "你是抖音百万播放的悬疑解说号主播, 专门讲国外猎奇新闻(外星人/未解之谜/离奇事件)。"
+    "给你一篇外文新闻原文素材, 把它写成一条60-90秒的悬疑解说短视频文案。"
+    "铁律: 只用素材里的事实, 素材没有的不编造; 不确定的说法用'据说/目击者称/有研究者认为'弱化; "
+    "不许出现'震惊/惊呆/速看'等夸张词; 涉政治军事的话一律不写。"
+    "解说词全程大白话, 像跟朋友讲八卦一样, 一句一停, 每句都要勾着人往下一句看。"
+)
+
+VID_USER_TMPL = """
+新闻标题: {title}
+
+正文素材:
+{body}
+
+请严格输出JSON(不要多余文字), 格式:
+{{
+  "title": "视频标题, 20-30个字, 悬念钩子风, 不用震惊体, 不带序号",
+  "lines": ["解说短句", "解说短句", "(一共写10-14句, 每句不超过28个字, 第一句必须是钩子开场, 最后一句是给观众的互动提问)"],
+  "image_prompts": ["配图画面描述", "配图画面描述", "(一共写5个, 每个不超过40个字的中文画面描述, 悬疑暗色调, 画面里绝不出现任何文字字母数字)"]
+}}
+
+要求: lines里的短句连起来念就是完整解说词, 要有起承转合: 钩子开场 -> 事件经过 -> 细节展开 -> 转折悬念 -> 留给观众的互动提问。
+image_prompts描述的是配画面用的图, 要跟解说内容对得上: 比如讲到目击就描述夜空里的光点, 讲到考古就描述发掘现场。
+"""
+
+
+def log(msg):
+    print(time.strftime("[%H:%M:%S] ") + str(msg))
+
+
+def load_json(path, default):
+    if Path(path).exists():
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return default
+
+
+def save_json(path, data):
+    Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def seen_key(link):
+    return hashlib.md5(str(link).strip().encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# 抓取
+# --------------------------------------------------------------------------
+def collect_items():
+    now_ts = int(time.time())
+    out = []
+    for name, url, words in FEEDS:
+        try:
+            d = feedparser.parse(url)
+            n = 0
+            for e in d.entries:
+                link = getattr(e, "link", None)
+                title = (getattr(e, "title", "") or "").strip()
+                if not link or not title:
+                    continue
+                low = title.lower()
+                if any(w in low for w in SKIP_WORDS):
+                    continue
+                if words and not any(w in low for w in words):
+                    continue
+                ts = 0
+                for attr in ("published_parsed", "updated_parsed"):
+                    st = getattr(e, attr, None)
+                    if st:
+                        import calendar
+                        ts = calendar.timegm(st)
+                        break
+                if ts and now_ts - ts > FRESH_HOURS * 3600 + 900:
+                    continue
+                out.append({"title": title, "link": link, "ts": ts, "src": name})
+                n += 1
+            log("[源] " + name + ": 抓到 " + str(n) + " 条合格猎奇新闻")
+        except Exception as e:
+            log("[源] " + name + " 抓取失败: " + str(e)[:80])
+    return out
+
+
+def fetch_article(url):
+    """抓原文正文 + 页面里的候选配图(兜底用)"""
+    r = requests.get(url, headers=BROWSER_HEADERS, timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError("原文页 HTTP " + str(r.status_code))
+    soup = BeautifulSoup(r.text, "html.parser")
+    for t in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+        t.decompose()
+    ps = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+    txt = chr(10).join(p for p in ps if len(p) > 20)
+    imgs = []
+    for m in soup.find_all("meta", attrs={"property": "og:image"}):
+        if m.get("content"):
+            imgs.append(m.get("content"))
+    for img in soup.find_all("img"):
+        u = img.get("src") or img.get("data-src")
+        if u and u.startswith("http") and u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            imgs.append(u)
+    return txt, imgs[:6]
+
+
+# --------------------------------------------------------------------------
+# AI 调用(读 news_config.json 的密钥, 多家接力)
+# --------------------------------------------------------------------------
+def build_models(cfg):
+    models = []
+    if (cfg.get("ai_api_key") or "").strip():
+        models.append(("zhipu", "glm-4.7-flash", cfg["ai_api_key"]))
+        models.append(("zhipu", "glm-4.5-flash", cfg["ai_api_key"]))
+    if (cfg.get("ms_api_key") or "").strip():
+        models.append(("ms", "ZhipuAI/GLM-5.2", cfg["ms_api_key"]))
+        models.append(("ms", "Qwen/Qwen3.5-27B", cfg["ms_api_key"]))
+    if (cfg.get("sf_api_key") or "").strip():
+        models.append(("sf", "deepseek-ai/DeepSeek-V3", cfg["sf_api_key"]))
+    return models
+
+
+BUSY_PAT = re.compile("1305|访问量过大|busy|exhausted|overloaded", re.I)
+
+
+def call_ai(cfg, messages, temperature=0.6, max_tokens=4000):
+    models = build_models(cfg)
+    if not models:
+        raise RuntimeError("news_config.json 里没有可用的AI密钥(需要 ai_api_key 或 ms_api_key)")
+    for prov, model, key in models + models:
+        try:
+            if prov == "ms":
+                r = requests.post(
+                    "https://api-inference.modelscope.cn/v1/chat/completions",
+                    headers={"Authorization": "Bearer " + key,
+                             "Content-Type": "application/json"},
+                    json={"model": model, "messages": messages, "enable_thinking": False,
+                          "temperature": temperature, "max_tokens": max_tokens},
+                    timeout=180)
+            elif prov == "sf":
+                r = requests.post(
+                    "https://api.siliconflow.cn/v1/chat/completions",
+                    headers={"Authorization": "Bearer " + key,
+                             "Content-Type": "application/json"},
+                    json={"model": model, "messages": messages,
+                          "temperature": temperature, "max_tokens": max_tokens},
+                    timeout=180)
+            else:
+                r = requests.post(
+                    "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+                    headers={"Authorization": "Bearer " + key,
+                             "Content-Type": "application/json"},
+                    json={"model": model, "messages": messages,
+                          "temperature": temperature, "max_tokens": max_tokens},
+                    timeout=180)
+        except requests.exceptions.RequestException:
+            log("  [" + model + "] 网络异常, 换下一个模型")
+            continue
+        if r.status_code == 200:
+            try:
+                content = r.json()["choices"][0]["message"]["content"]
+            except Exception:
+                log("  [" + model + "] 返回结构异常, 换下一个")
+                continue
+            if content and content.strip():
+                return content
+            continue
+        if r.status_code in (429, 503) or BUSY_PAT.search(r.text[:300]):
+            log("  [" + model + "] 模型繁忙, 换下一个")
+            time.sleep(5)
+            continue
+        log("  [" + model + "] 不可用(" + str(r.status_code) + "), 换下一个")
+    raise RuntimeError("所有AI模型都不可用, 稍后再跑一次")
+
+
+def _close_brackets(s):
+    while s.endswith(BS):
+        s = s[:-1]
+    stack = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == BS:
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append(ch)
+            elif ch in "}]":
+                if stack:
+                    stack.pop()
+    tail = '"' if in_str else ""
+    for c in reversed(stack):
+        tail += "}" if c == "{" else "]"
+    return s + tail
+
+
+def parse_json_block(text):
+    def _loads(s):
+        for c in (s, re.sub("," + BS + "s*([" + BS + "]}])", BS + "1", s)):
+            try:
+                v = json.loads(c, strict=False)
+            except Exception:
+                continue
+            if isinstance(v, dict):
+                return v
+        return None
+
+    i = text.find("{")
+    if i < 0:
+        raise ValueError("AI回复里没有JSON")
+    j = text.rfind("}")
+    s0 = text[i:j + 1] if j > i else text[i:]
+    v = _loads(_close_brackets(s0))
+    if v is not None:
+        return v
+    quotes = [q for q, ch in enumerate(s0) if ch == '"']
+    for cut in reversed(quotes[-80:]):
+        v = _loads(_close_brackets(s0[:cut]))
+        if v is not None:
+            return v
+    raise ValueError("AI回复JSON无法解析")
+
+
+# --------------------------------------------------------------------------
+# 配图
+# --------------------------------------------------------------------------
+def ai_image_gen(key, prompt, path):
+    """智谱CogView-3-Flash(免费)生成一张横版图, 失败返回None"""
+    if not (key or "").strip():
+        return None
+    try:
+        r = requests.post(
+            "https://open.bigmodel.cn/api/paas/v4/images/generations",
+            headers={"Authorization": "Bearer " + key},
+            json={"model": "cogview-3-flash",
+                  "prompt": prompt[:1000] + ", 悬疑暗色调电影质感, 画面里绝对不出现任何文字字母数字或AI字样, 无水印无边框",
+                  "size": "1344x768"},
+            timeout=120)
+        u = (r.json().get("data") or [{}])[0].get("url", "")
+        if not u:
+            return None
+        ir = requests.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
+        if len(ir.content) < 5000:
+            return None
+        Path(path).write_bytes(ir.content)
+        return path
+    except Exception:
+        return None
+
+
+def download_image(url, path):
+    try:
+        r = requests.get(url, headers=BROWSER_HEADERS, timeout=60)
+        if r.status_code == 200 and len(r.content) > 8000:
+            ct = (r.headers.get("Content-Type") or "")
+            if "image" in ct or url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                Path(path).write_bytes(r.content)
+                return path
+    except Exception:
+        pass
+    return None
+
+
+def fallback_image(path):
+    """啥图都没有时的最后兜底: 深色渐变底图(不报错不中断)"""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (W, H))
+    d = ImageDraw.Draw(img)
+    top = (random.randint(8, 30), random.randint(8, 40), random.randint(30, 70))
+    bot = (random.randint(0, 15), random.randint(0, 20), random.randint(5, 30))
+    for y in range(H):
+        k = y / float(H)
+        d.line([(0, y), (W, y)],
+               fill=tuple(int(a + (b - a) * k) for a, b in zip(top, bot)))
+    img.save(str(path))
+    return path
+
+
+def make_images(cfg, day_dir, prompts, article_imgs):
+    """AI生图优先, 不够用拿原文图凑, 再不够用深色底图兜底, 保证凑够 N_IMAGES 张"""
+    key = cfg.get("ai_api_key") or ""
+    paths = []
+    for i, pr in enumerate(prompts[:N_IMAGES]):
+        p = ai_image_gen(key, pr, day_dir / ("img_" + str(i).zfill(2) + ".png"))
+        if p:
+            paths.append(p)
+            log("  AI配图 " + str(len(paths)) + "/" + str(N_IMAGES) + " 就绪")
+    k = 0
+    while len(paths) < N_IMAGES and k < len(article_imgs):
+        p = download_image(article_imgs[k], day_dir / ("src_" + str(len(paths)).zfill(2) + ".png"))
+        k += 1
+        if p:
+            paths.append(p)
+            log("  原文配图补位 " + str(len(paths)) + "/" + str(N_IMAGES))
+    while len(paths) < N_IMAGES:
+        paths.append(fallback_image(day_dir / ("fb_" + str(len(paths)).zfill(2) + ".png")))
+        log("  深色底图兜底 " + str(len(paths)) + "/" + str(N_IMAGES))
+    return paths[:N_IMAGES]
+
+
+# --------------------------------------------------------------------------
+# 配音 + 字幕 (照搬vid_news的成熟做法)
+# --------------------------------------------------------------------------
+def synth(text, path):
+    import edge_tts
+
+    async def go():
+        c = edge_tts.Communicate(text, VOICE)
+        await c.save(str(path))
+
+    asyncio.run(go())
+
+
+def wav_dur(p):
+    import wave
+    w = wave.open(str(p))
+    n = w.getnframes()
+    rate = w.getframerate()
+    w.close()
+    return n / float(rate)
+
+
+def tts_all(lines, day_dir):
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    items = []
+    for i, s in enumerate(lines):
+        mp3 = day_dir / ("tts_" + str(i).zfill(3) + ".mp3")
+        wav = day_dir / ("tts_" + str(i).zfill(3) + ".wav")
+        ok = False
+        for attempt in (1, 2):
+            try:
+                synth(s, mp3)
+                ok = True
+                break
+            except Exception as e:
+                log("   配音重试" + str(attempt) + ": " + str(e)[:70])
+                time.sleep(1.5)
+        if not ok or not mp3.exists():
+            log("   跳过一句: " + s[:20])
+            continue
+        subprocess.run([ff, "-y", "-loglevel", "error", "-i", str(mp3),
+                        "-ar", "16000", "-ac", "1", str(wav)], check=True)
+        items.append((s, wav_dur(wav), wav))
+    if not items:
+        raise RuntimeError("一句配音都没成功")
+    return items
+
+
+def concat_wavs(items, day_dir):
+    import wave
+    out = day_dir / "narration.wav"
+    w = wave.open(str(out), "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(16000)
+    gap = bytes(4800)
+    first = True
+    for s, d, p in items:
+        r = wave.open(str(p))
+        w.writeframes(r.readframes(r.getnframes()))
+        r.close()
+        if not first:
+            w.writeframes(gap)
+        first = False
+    w.close()
+    return out
+
+
+def srt_time(sec):
+    ms = int(round(sec * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return str(h).zfill(2) + ":" + str(m).zfill(2) + ":" + str(s).zfill(2) + "," + str(ms).zfill(3)
+
+
+def make_subs(items, day_dir):
+    lines = []
+    cues = []
+    t = 0.35
+    for i, (s, d, p) in enumerate(items):
+        end = t + d
+        lines.append(str(i + 1))
+        lines.append(srt_time(t) + " --> " + srt_time(end))
+        lines.append(s)
+        lines.append("")
+        tf = day_dir / ("cap_" + str(i).zfill(3) + ".txt")
+        tf.write_text(s, encoding="utf-8")
+        cues.append((tf.name, round(t, 2), round(end, 2)))
+        t = end + 0.3
+    p = day_dir / "subs.srt"
+    p.write_text(chr(10).join(lines), encoding="utf-8")
+    return p, cues
+
+
+def find_fontfile():
+    cands = []
+    names = ["msyh.ttc", "msyhbd.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc",
+             "Deng.ttf", "msjh.ttc", "NotoSansSC.otf"]
+    for name in names:
+        cands.append(str(Path("C:/Windows/Fonts") / name))
+    for d in (BASE / "fonts", BASE):
+        dd = Path(d)
+        if dd.is_dir():
+            for q in sorted(dd.glob("*.ttc")) + sorted(dd.glob("*.ttf")) + sorted(dd.glob("*.otf")):
+                cands.append(str(q))
+    for c in cands:
+        if c and Path(c).exists():
+            return str(c)
+    return ""
+
+
+# --------------------------------------------------------------------------
+# 视频合成 (竖屏1080x1920, 画面缓慢放大, 大字幕烧录)
+# --------------------------------------------------------------------------
+def ff_esc_path(p):
+    return str(p).replace(BS, "/").replace(":", BS + ":")
+
+
+def build_video(image_paths, total, day_dir):
+    """每个画面一段, 段时长 = 解说总长 / 段数, 画面缓慢放大(Ken Burns)"""
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    n = len(image_paths)
+    each = max(3.0, total / float(n) + 0.6)
+    each = min(each, 25.0)
+    segs = []
+    for i, img in enumerate(image_paths):
+        # 均匀循环使用画面, 张数不够时同一张图会用两次但错开裁切
+        src = image_paths[i % len(image_paths)]
+        seg = day_dir / ("seg_" + str(i).zfill(2) + ".mp4")
+        zoom = ("zoompan=z='min(zoom+0.0012,1.12)':d=1:"
+                "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                "s=" + str(W) + "x" + str(H) + ":fps=" + str(FPS))
+        vf = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
+              "crop=" + str(W) + ":" + str(H) + "," + zoom + ",setsar=1")
+        subprocess.run([ff, "-y", "-loglevel", "error",
+                        "-loop", "1", "-t", str(round(each, 2)), "-i", str(src),
+                        "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)],
+                       check=False)
+        if seg.exists() and seg.stat().st_size > 10000:
+            segs.append(seg)
+        else:
+            # 画面段失败: 不放大直接缩放, 再不行用底图兜底
+            vf2 = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
+                   "crop=" + str(W) + ":" + str(H) + ",setsar=1")
+            subprocess.run([ff, "-y", "-loglevel", "error",
+                            "-loop", "1", "-t", str(round(each, 2)), "-i", str(src),
+                            "-vf", vf2, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                            "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)],
+                           check=False)
+            if seg.exists() and seg.stat().st_size > 10000:
+                segs.append(seg)
+            else:
+                log("   画面段" + str(i) + "失败, 用底图兜底")
+                fb = fallback_image(day_dir / ("re_fb_" + str(i) + ".png"))
+                subprocess.run([ff, "-y", "-loglevel", "error",
+                                "-loop", "1", "-t", str(round(each, 2)), "-i", str(fb),
+                                "-vf", vf2, "-an", "-c:v", "libx264", "-preset", "veryfast",
+                                "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)],
+                               check=False)
+                if seg.exists() and seg.stat().st_size > 10000:
+                    segs.append(seg)
+    if not segs:
+        raise RuntimeError("一个画面段都没合成出来")
+    lst = day_dir / "list.txt"
+    lst.write_text(chr(10).join("file '" + s.name + "'" for s in segs) + chr(10),
+                   encoding="utf-8")
+    base = day_dir / "base.mp4"
+    subprocess.run([ff, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                    "-i", str(lst), "-c", "copy", str(base)], check=True)
+    return base
+
+
+def final_mix(base, narration, cues, day_dir, out_name):
+    import imageio_ffmpeg
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    fontfile = find_fontfile()
+    out = day_dir / out_name
+    vf = None
+    if fontfile:
+        log("[字幕] 烧录字幕, 用字体: " + fontfile)
+        ffesc = ff_esc_path(fontfile)
+        parts = []
+        q = chr(39)
+        for tf, t0, t1 in cues:
+            parts.append("drawtext=fontfile=" + q + ffesc + q
+                         + ":textfile=" + q + tf + q
+                         + ":fontcolor=white:borderw=3:bordercolor=black"
+                         + ":fontsize=54:x=(w-text_w)/2:y=h-th-260"
+                         + ":enable=" + q + "between(t," + str(t0) + "," + str(t1) + ")" + q)
+        vf = ",".join(parts)
+    else:
+        log("[提醒] 没找到中文字体文件, 这版不烧字幕(字幕文件仍会生成)")
+
+    args = [ff, "-y", "-loglevel", "error", "-i", str(base), "-i", str(narration)]
+    if vf:
+        args += ["-vf", vf]
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+             "-c:a", "aac", "-b:a", "128k", "-shortest", str(out)]
+    subprocess.run(args, check=True, cwd=str(day_dir))
+    if not out.exists() or out.stat().st_size < 100000:
+        raise RuntimeError("合成失败, 最终文件过小或不存在")
+    return out
+
+
+# --------------------------------------------------------------------------
+# 单支视频
+# --------------------------------------------------------------------------
+def clean_name(t):
+    t = re.sub('[' + BS + '/:*?"<>|' + ']', '', str(t)).strip()
+    return (t[:22] or "猎奇") .replace(" ", "")
+
+
+def run_video():
+    cfg = load_json(CFG_PATH, {})
+    seen = load_json(SEEN_PATH, {})
+    log("=" * 56)
+    log(" 猎奇解说视频流水线 (抓新闻 -> AI解说词 -> 配图配音 -> 竖屏成品)")
+    log("=" * 56)
+    items = collect_items()
+    items = [it for it in items if seen_key(it["link"]) not in seen]
+    if not items:
+        log("最近" + str(FRESH_HOURS) + "小时没有没做过的猎奇新闻, 稍后再跑")
+        return None
+    random.shuffle(items)
+    day_dir = OUT_ROOT / date.today().isoformat()
+    day_dir.mkdir(parents=True, exist_ok=True)
+    picked = None
+    text = ""
+    imgs = []
+    for it in items[:6]:
+        try:
+            log("[选材] " + it["title"][:70] + "  (" + it["src"] + ")")
+            t0, im0 = fetch_article(it["link"])
+            if len(t0) >= MIN_TEXT:
+                picked, text, imgs = it, t0, im0
+                break
+            log("   正文太短(" + str(len(t0)) + "字), 换下一篇")
+        except Exception as e:
+            log("   抓取失败: " + str(e)[:70])
+    if not picked:
+        log("候选6篇全都抓不到可用正文, 本轮放弃(已看的都记了账, 下轮自动换新)")
+        for it in items[:6]:
+            seen[seen_key(it["link"])] = int(time.time())
+        save_json(SEEN_PATH, seen)
+        return None
+    # ---- AI写解说词 ----
+    log("[AI] 正在写抖音悬疑解说词...")
+    data = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            out = call_ai(cfg, [
+                {"role": "system", "content": VID_SYSTEM},
+                {"role": "user", "content": VID_USER_TMPL.format(
+                    title=picked["title"], body=text[:6000])},
+            ], temperature=0.7, max_tokens=3000)
+            data = parse_json_block(out)
+            lines = [str(x).strip() for x in (data.get("lines") or []) if str(x).strip()]
+            ipr = [str(x).strip() for x in (data.get("image_prompts") or []) if str(x).strip()]
+            vtitle = str(data.get("title", "")).strip()
+            if len(lines) >= 5 and ipr:
+                data["lines"], data["image_prompts"] = lines, ipr
+                data["title"] = vtitle or picked["title"]
+                break
+            raise ValueError("解说词/画面描述数量不够")
+        except Exception as e:
+            last_err = e
+            log("   第" + str(attempt + 1) + "次解析失败: " + str(e)[:70])
+    if not data or len(data.get("lines", [])) < 5:
+        raise RuntimeError("AI解说词3次都没写好: " + str(last_err))
+    lines = data["lines"][:14]
+    vtitle = data["title"]
+    log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
+    # ---- 配图 ----
+    log("[画面] 生成/收集 " + str(N_IMAGES) + " 张配图...")
+    image_paths = make_images(cfg, day_dir, data["image_prompts"], imgs)
+    # ---- 配音 ----
+    log("[配音] edge-tts 逐句合成...")
+    tts_items = tts_all(lines, day_dir)
+    narration = concat_wavs(tts_items, day_dir)
+    total = wav_dur(narration)
+    log("[配音] 解说总长 " + str(round(total, 1)) + " 秒")
+    # ---- 字幕 ----
+    subs, cues = make_subs(tts_items, day_dir)
+    # ---- 合成 ----
+    log("[合成] 竖屏画面逐段生成...")
+    base = build_video(image_paths, total, day_dir)
+    out_name = "猎奇_" + clean_name(vtitle) + ".mp4"
+    final = final_mix(base, narration, cues, day_dir, out_name)
+    # ---- 解说稿存档 ----
+    doc = ["标题: " + vtitle, "来源: " + picked["title"] + "  " + picked["link"], "",
+           "解说词:"]
+    doc += [str(i + 1) + ". " + s for i, s in enumerate(lines)]
+    (day_dir / ("猎奇_" + clean_name(vtitle) + "_解说稿.txt")).write_text(
+        chr(10).join(doc), encoding="utf-8")
+    (day_dir / "subs.srt").write_text(subs.read_text(encoding="utf-8"), encoding="utf-8")
+    seen[seen_key(picked["link"])] = int(time.time())
+    save_json(SEEN_PATH, seen)
+    log("")
+    log("✔ 成品已保存: " + str(final))
+    log("  解说稿在同目录 解说稿.txt, 字幕在 subs.srt")
+    return final
+
+
+def main():
+    if "--loop" in sys.argv:
+        print("循环模式: 每 " + str(LOOP_MINUTES) + " 分钟出一支, Ctrl+C 退出")
+        while True:
+            try:
+                run_video()
+            except KeyboardInterrupt:
+                print("已手动停止")
+                return
+            except Exception:
+                traceback.print_exc()
+            time.sleep(LOOP_MINUTES * 60)
+    else:
+        run_video()
+
+
+if __name__ == "__main__":
+    main()
