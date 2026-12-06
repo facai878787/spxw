@@ -559,7 +559,8 @@ def fallback_image(path):
 
 def shot_queries(cfg, shots):
     """把每个中文镜头描述翻译成Pexels可搜的英文实拍素材搜索词; 没配置/失败返回[]"""
-    if not str(cfg.get("pexels_api_key") or "").strip():
+    if not (str(cfg.get("pixabay_api_key") or "").strip()
+            or str(cfg.get("pexels_api_key") or "").strip()):
         return []
     try:
         out = call_ai(cfg, [
@@ -585,6 +586,42 @@ def shot_queries(cfg, shots):
     except Exception as e:
         log("   [实拍素材] 搜索词翻译失败, 本轮不用实拍库: " + str(e)[:60])
         return []
+
+
+def pixabay_find(key, query, path):
+    """Pixabay免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 失败返回None"""
+    try:
+        r = requests.get(
+            "https://pixabay.com/api/videos/",
+            params={"key": key, "q": query, "video_type": "vertical", "per_page": 20},
+            headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        if r.status_code != 200:
+            log("   [实拍素材] Pixabay搜索失败 HTTP " + str(r.status_code)
+                + " (密钥不对或限流, 自动改用AI画面)")
+            return None
+        hits = r.json().get("hits") or []
+        random.shuffle(hits)
+        cands = []
+        for v in hits:
+            if int(v.get("duration") or 0) > 60:
+                continue
+            vd = v.get("videos") or {}
+            for sz in ("large", "medium"):
+                f = vd.get(sz) or {}
+                w = int(f.get("width") or 0)
+                h = int(f.get("height") or 0)
+                if w >= 540 and h >= 900 and h > w and f.get("url"):
+                    cands.append((w, f.get("url")))
+        cands.sort(key=lambda x: -x[0])
+        for _, link in cands[:3]:
+            ir = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=180)
+            if len(ir.content) > 200000:
+                Path(path).write_bytes(ir.content)
+                return path
+        return None
+    except Exception as e:
+        log("   [实拍素材] Pixabay下载失败: " + str(e)[:60])
+        return None
 
 
 def pexels_find(key, query, path):
@@ -625,14 +662,19 @@ def make_visuals(cfg, day_dir, shots, article_imgs):
     """每个镜头优先级: Pexels真人实拍视频 -> 智谱AI动态段 -> AI静图 -> 原文图 -> 星空兜底
     返回 (stills, clips, srcs); 拿不到的位置clips是None, srcs标注来源"""
     key = cfg.get("ai_api_key") or ""
-    pk = str(cfg.get("pexels_api_key") or "").strip()
-    queries = shot_queries(cfg, shots) if pk else []
+    pk = str(cfg.get("pixabay_api_key") or "").strip()
+    pk2 = str(cfg.get("pexels_api_key") or "").strip()
+    queries = shot_queries(cfg, shots) if (pk or pk2) else []
     stills, clips, srcs = [], [], []
     for i, sp in enumerate(shots[:N_SHOTS]):
         clip = None
         src = ""
         if pk and i < len(queries):
-            clip = pexels_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
+            clip = pixabay_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
+            if clip:
+                src = "实拍"
+        if not clip and pk2 and i < len(queries):
+            clip = pexels_find(pk2, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
             if clip:
                 src = "实拍"
         if not clip:
@@ -1060,7 +1102,7 @@ def run_video(mode="weird"):
     n_dyn = sum(1 for s in vsrc if s == "AI动态")
     log("画面统计: 真人实拍 " + str(n_real) + "/" + str(N_SHOTS)
         + ", AI动态 " + str(n_dyn) + "/" + str(N_SHOTS)
-        + ", 其余AI静图/兜底(实拍越多越真实; 想要更多实拍就去Pexels申请免费密钥填进news_config.json)")
+        + ", 其余AI静图/兜底(实拍越多越真实; 想要更多实拍就去pixabay.com注册拿免费密钥填进news_config.json的pixabay_api_key)")
     seen[seen_key(picked["link"])] = int(time.time())
     save_json(SEEN_PATH, seen)
     log("")
