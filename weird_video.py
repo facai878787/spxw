@@ -55,6 +55,7 @@ TTS_VOLUME = "+4%"    # 音量略大
 OUT_NEWS_ROOT = Path("D:/视频简报/新闻解说")
 W, H, FPS = 1080, 1920, 25
 N_SHOTS = 18          # 一支视频用几个镜头(多镜头快切才像抖音讲解, 每个镜头先出静图兜底, 再尝试AI视频段)
+VERSION_TAG = "快切v2(14-18镜头/单镜头最长9秒/新闻人物三道拦截/物料不重样)"   # 启动横幅会打印, 一眼确认跑的是新代码
 CV_MODEL = "cogvideox-flash"   # 智谱免费视频生成模型(和CogView同一个key)
 MIN_TEXT = 300        # 原文正文少于这个字数就换下一篇
 FRESH_HOURS = 36      # 只抓最近36小时的猎奇新闻
@@ -1537,6 +1538,7 @@ def run_video(mode="weird"):
     # mode: "weird"=猎奇解说(单主播), "news"=新闻大事件讲解(双主播对话开场+旁白拆解)
     is_news = (mode == "news")
     tag = "新闻" if is_news else "猎奇"
+    log("[版本] " + VERSION_TAG + "  (如果你看不到这行, 说明跑的是旧文件, 请重新下载)")
     out_root = OUT_NEWS_ROOT if is_news else OUT_ROOT
     cfg = load_json(CFG_PATH, {})
     seen = load_json(SEEN_PATH, {})
