@@ -54,7 +54,7 @@ TTS_PITCH = "+6Hz"    # 音调略抬高, 提气
 TTS_VOLUME = "+4%"    # 音量略大
 OUT_NEWS_ROOT = Path("D:/视频简报/新闻解说")
 W, H, FPS = 1080, 1920, 25
-N_SHOTS = 10          # 一支视频用几个镜头(多镜头快切才像抖音讲解, 每个镜头先出静图兜底, 再尝试AI视频段)
+N_SHOTS = 18          # 一支视频用几个镜头(多镜头快切才像抖音讲解, 每个镜头先出静图兜底, 再尝试AI视频段)
 CV_MODEL = "cogvideox-flash"   # 智谱免费视频生成模型(和CogView同一个key)
 MIN_TEXT = 300        # 原文正文少于这个字数就换下一篇
 FRESH_HOURS = 36      # 只抓最近36小时的猎奇新闻
@@ -208,10 +208,10 @@ NEWS_USER_TMPL = """
     {{"s": "A", "t": "男主播追问式悬念, 引出后面拆解"}},
     {{"s": "旁白", "t": "从这里开始进入正片拆解"}}
   ],
-  "shots": ["特写实拍镜头描述", "特写实拍镜头描述", "(一共写8-10个, 每个不超过40个字的中文镜头描述, 仿照新闻纪录片实拍: 手指特写点屏幕/交易大屏红绿数字闪烁/鈔票硬币微距/人群背影/深夜城市大屏, 按解说顺序排, 每个镜头有清晰主体+强烈光影, 东西在动或镜头在推拉, 禁止一片漆黑, 画面里绝不出现文字字母数字)"]
+  "shots": ["特写实拍镜头描述", "特写实拍镜头描述", "(一共写14-18个, 每个不超过40个字的中文镜头描述, 仿照新闻纪录片实拍: 手指特写点屏幕/交易大屏红绿数字闪烁/鈔票硬币微距/人群背影/深夜城市大屏, 按解说顺序排, 每个镜头有清晰主体+强烈光影, 东西在动或镜头在推拉, 禁止一片漆黑, 画面里绝不出现文字字母数字)"]
 }}
 
-shots也是重点: 每2-4句解说换一个画面(快切节奏像抖音新闻讲解), 特写优先——讲到数字写交易大屏红绿数字特写, 讲到事件写手部/人群/城市夜景特写, 禁止写大而空的远景。
+shots也是重点: 每1-2句解说就换一个画面, 一个画面绝不停留超过8秒(快切节奏像抖音新闻讲解), 特写优先——讲到数字写交易大屏红绿数字特写, 讲到事件写手部/人群/城市夜景特写, 禁止写大而空的远景。
 lines要求(最重要):
 - 一共写16-24句, 每句t不超过30个字;
 - 开头A和B对话4-6句, 像两个主播搭档炸场搭话: A第一句就是黄金3秒勾子(最炸的事实/数字+悬念), B接上补关键细节, A再抛反问追问, B给出劲爆答案; 把'发生了什么'用最猛的数字和事实砸出来, 对话要像真人接话不许客套;
@@ -856,12 +856,41 @@ def pexels_find(key, query, path, cfg=None):
         return None
 
 
-def _split_event_segments(ff, raw, day_dir, tag, out, max_seg=4):
+def _img_person_heavy(cfg, path):
+    """用免费视觉模型看一张图: 画面主体是不是新闻人物(讲话/采访/演讲/人脸特写); 是->True"""
+    import base64
+    key = str(cfg.get("ai_api_key") or "").strip()
+    if not key:
+        return False
+    try:
+        b64 = base64.b64encode(Path(path).read_bytes()).decode()
+        r = requests.post(
+            str(cfg.get("ai_url") or "https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            json={"model": "glm-4v-flash", "max_tokens": 10,
+                  "messages": [{"role": "user", "content": [
+                      {"type": "image_url",
+                       "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                      {"type": "text",
+                       "text": "这个画面主体是不是新闻人物(讲话/采访/演讲/人脸特写)? 只回答两个字: 是 或 否"}]}]},
+            timeout=60)
+        txt = ""
+        try:
+            ch = (r.json().get("choices") or [{}])[0].get("message") or {}
+            txt = str(ch.get("content") or "").strip()
+        except Exception:
+            txt = ""
+        return ("否" not in txt) and ("是" in txt)
+    except Exception:
+        return False
+
+
+def _split_event_segments(ff, raw, day_dir, tag, out, max_seg=6):
     """把下载好的事件视频拆成每10秒一段, 最多max_seg段, 成功的段加进out"""
     for si in range(max_seg):
         seg = day_dir / (tag + "_" + str(si) + ".mp4")
         try:
-            subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(si * 10),
+            subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(10 + si * 10),
                             "-t", "10", "-i", str(raw),
                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                             "-an", "-r", str(FPS), str(seg)], check=True,
@@ -944,11 +973,22 @@ def fetch_event_clips(cfg, day_dir, ev_urls):
                 raw = got[0]
             if not raw.exists() or raw.stat().st_size < 1000000:
                 continue
-            _split_event_segments(ff, raw, day_dir, "event_" + str(vi), out)
+            got_segs = []
+            _split_event_segments(ff, raw, day_dir, "event_" + str(vi), got_segs)
             try:
                 raw.unlink()
             except Exception:
                 pass
+            # 人物拦截: 是新闻人物(主播/讲话/采访/人脸特写)的片段直接扔掉, 永远不进成片
+            for seg in got_segs:
+                if clip_person_heavy(cfg, seg):
+                    log("   [事件视频] 一段画面里有新闻人物(讲话/采访/人脸特写), 已丢弃")
+                    try:
+                        seg.unlink()
+                    except Exception:
+                        pass
+                else:
+                    out.append(seg)
         except Exception as e:
             log("   [事件视频] 单个来源失败(不影响出片): " + str(e)[:60])
     if out:
@@ -968,24 +1008,40 @@ def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
     event_clips = fetch_event_clips(cfg, day_dir, article_vids)
     if article_imgs:
         log("[画面] 原文里找到" + str(min(6, len(article_imgs))) + "张现场照片, 优先当画面(比AI图真实)")
+    # 物料队列: 事件片段和现场照片交替排成一队, 每个只用一次(绝不重样); 队列用完才走素材库
+    pool = []
+    for k in range(max(len(event_clips), len(article_imgs))):
+        if k < len(event_clips):
+            pool.append(("clip", event_clips[k]))
+        if k < len(article_imgs):
+            pool.append(("photo", k))
+    log("[画面] 物料排片: 事件视频片段" + str(len(event_clips)) + "段 + 现场照片" + str(len(article_imgs))
+        + "张, 一隔一穿插每个只用一次; 不够的镜头按解说词去素材库找")
+    n_shot = min(N_SHOTS, max(len(shots), 1))
     stills, clips, srcs = [], [], []
-    for i, sp in enumerate(shots[:N_SHOTS]):
+    for i, sp in enumerate(shots[:n_shot]):
         clip = None
         src = ""
-        # 最优先: 原文页里的真实现场事件视频(拆好的片段轮着用)
-        # 和原文现场照片一隔一穿插, 画面变化更碎更像专业剪辑, 不像整段搬运
-        if event_clips and (i % 2 == 0 or not article_imgs):
-            clip = event_clips[i % len(event_clips)]
-            src = "实拍"
-        # 其次: 原文里的现场照片(真实、跟事件对应, 后面Ken Burns运镜让它动起来)
-        # 参考抖音同类视频: 真实现场照片比无关的风景素材强得多
         still_ph = None
-        if not clip and i < len(article_imgs):
-            still_ph = download_image(article_imgs[i % len(article_imgs)],
-                                      day_dir / ("src_" + str(i).zfill(2) + ".png"))
-            if still_ph and not src:
+        # 先从物料队列取(事件片段/现场照片, 一隔一, 不重样)
+        if i < len(pool):
+            kind, val = pool[i]
+            if kind == "clip":
+                clip = val
                 src = "实拍"
-        # 再次: 素材库实拍视频
+            else:
+                ph = download_image(article_imgs[val], day_dir / ("src_" + str(i).zfill(2) + ".png"))
+                if ph:
+                    if _img_person_heavy(cfg, ph):
+                        log("  镜头" + str(i + 1) + " 原文照片里是新闻人物, 丢弃改走素材库")
+                        try:
+                            Path(ph).unlink()
+                        except Exception:
+                            pass
+                    else:
+                        still_ph = ph
+                        src = "实拍"
+        # 素材库实拍视频(按这个镜头的解说内容搜, 每个镜头搜索词都不同)
         if not clip and not still_ph and pk and i < len(queries):
             for q in queries[i]:
                 clip = pixabay_find(pk, q, day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
@@ -998,7 +1054,7 @@ def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
                 if clip:
                     src = "实拍"
                     break
-        # AI画面降为最后兜底: 库里没搜到就复用本支已抓到的真实片段, 保证全片尽量都是真实画面
+        # AI画面最后兜底: 库里没搜到就复用本支已抓到的真实片段(隔开的, 不会相邻重样)
         if not clip and not still_ph and any(clips):
             have = [k for k in range(len(clips)) if clips[k]]
             clip = clips[have[i % len(have)]]
@@ -1024,12 +1080,8 @@ def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
         clips.append(clip)
         srcs.append(src)
         extra = ("  [搜索词: " + "/".join(queries[i][:2]) + "]") if (queries and i < len(queries) and queries[i]) else ""
-        log("  镜头" + str(i + 1) + "/" + str(N_SHOTS) + " [" + src + "]" + extra)
-    while len(stills) < N_SHOTS:
-        stills.append(fallback_image(day_dir / ("fb2_" + str(len(stills)).zfill(2) + ".png")))
-        srcs.append("兜底")
-        clips.append(None)
-    return stills[:N_SHOTS], clips[:N_SHOTS], srcs[:N_SHOTS]
+        log("  镜头" + str(i + 1) + "/" + str(n_shot) + " [" + src + "]" + extra)
+    return stills[:n_shot], clips[:n_shot], srcs[:n_shot]
 
 
 # --------------------------------------------------------------------------
@@ -1311,7 +1363,7 @@ def build_video(stills, clips, total, day_dir):
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     n = len(stills)
     each = max(3.0, total / float(n) + 0.6)
-    each = min(each, 25.0)
+    each = min(each, 9.0)
     punch = ",eq=contrast=1.09:saturation=1.22,vignette=angle=PI/5"
     vf2 = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
            "crop=" + str(W) + ":" + str(H) + punch + ",setsar=1")
@@ -1596,7 +1648,7 @@ def run_video(mode="weird"):
     vtitle = data["title"]
     log("[AI] 解说词OK: " + str(len(lines)) + "句, 标题: " + vtitle[:40])
     # ---- 画面 ----
-    log("[画面] " + str(N_SHOTS) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
+    log("[画面] " + str(min(N_SHOTS, len(data["shots"]))) + "个镜头: 先出静图兜底, 再逐个生成AI动态画面...")
     image_paths, clips, vsrc = make_visuals(cfg, day_dir, data["shots"], imgs, ev_vids)
     # ---- 配音 ----
     log("[配音] edge-tts 逐句合成" + ("(男主播A+女主播B+旁白)..." if is_news else "..."))
@@ -1644,8 +1696,8 @@ def run_video(mode="weird"):
     tip = ""
     if not str(cfg.get("pixabay_api_key") or "").strip() and n_real < N_SHOTS:
         tip = "(想要更多实拍就去pixabay.com注册拿免费密钥填进news_config.json的pixabay_api_key)"
-    log("画面统计: 真人实拍 " + str(n_real) + "/" + str(N_SHOTS)
-        + ", AI动态 " + str(n_dyn) + "/" + str(N_SHOTS)
+    log("画面统计: 真人实拍 " + str(n_real) + "/" + str(max(1, len(vsrc)))
+        + ", AI动态 " + str(n_dyn) + "/" + str(max(1, len(vsrc)))
         + ", 其余AI静图/兜底" + tip)
     seen[seen_key(picked["link"])] = int(time.time())
     seen[seen_key(picked["title"])] = int(time.time())   # 标题也记账, 防止同一篇换链接被重做
