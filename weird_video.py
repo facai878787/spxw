@@ -94,7 +94,7 @@ VID_USER_TMPL = """
 {{
   "title": "视频标题, 20-30个字, 悬念钩子风, 不用震惊体, 不带序号",
   "lines": ["解说短句", "解说短句", "(一共写10-14句, 每句不超过28个字, 第一句必须是钩子开场, 最后一句是给观众的互动提问)"],
-  "shots": ["动态镜头描述", "动态镜头描述", "(一共写6个, 每个不超过45个字的中文镜头描述, 描述一个会动的画面+镜头怎么动, 悬疑暗色调, 例如: 深夜树林边缘一个黑影缓缓穿过, 镜头跟随。画面里绝不出现任何文字字母数字)"]
+  "shots": ["动态镜头描述", "动态镜头描述", "(一共写6个, 每个不超过45个字的中文镜头描述, 描述一个会动的画面+镜头怎么动, 例如: 深夜树林边缘一个黑影缓缓穿过, 手电光束照亮树干, 镜头跟随。每个镜头必须有清晰可见的主体和强烈的光影明暗对比, 禁止写成一片漆黑看不清东西的画面, 画面里绝不出现任何文字字母数字)"]
 }}
 
 要求: lines里的短句连起来念就是完整解说词, 要有起承转合: 钩子开场 -> 事件经过 -> 细节展开 -> 转折悬念 -> 留给观众的互动提问。
@@ -308,28 +308,34 @@ def parse_json_block(text):
 # --------------------------------------------------------------------------
 # 配图 + AI动态视频段
 # --------------------------------------------------------------------------
-def ai_image_gen(key, prompt, path):
-    """智谱CogView-3-Flash(免费)生成一张横版图, 失败返回None"""
+def ai_image_gen(key, prompt, path, tries=3):
+    """智谱CogView-3-Flash(免费)生成一张横版图; 限流/失败自动重试, 全败返回None"""
     if not (key or "").strip():
         return None
-    try:
-        r = requests.post(
-            "https://open.bigmodel.cn/api/paas/v4/images/generations",
-            headers={"Authorization": "Bearer " + key},
-            json={"model": "cogview-3-flash",
-                  "prompt": prompt[:1000] + ", 悬疑暗色调电影质感, 画面里绝对不出现任何文字字母数字或AI字样, 无水印无边框",
-                  "size": "1344x768"},
-            timeout=120)
-        u = (r.json().get("data") or [{}])[0].get("url", "")
-        if not u:
-            return None
-        ir = requests.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
-        if len(ir.content) < 5000:
-            return None
-        Path(path).write_bytes(ir.content)
-        return path
-    except Exception:
-        return None
+    full = (prompt[:1000]
+            + ", 画面主体清晰突出, 有强烈光影明暗对比, 电影质感, 悬疑氛围但绝不是一片黑, "
+              "画面里绝对不出现任何文字字母数字或AI字样, 无水印无边框")
+    for k in range(tries):
+        try:
+            r = requests.post(
+                "https://open.bigmodel.cn/api/paas/v4/images/generations",
+                headers={"Authorization": "Bearer " + key},
+                json={"model": "cogview-3-flash", "prompt": full, "size": "1344x768"},
+                timeout=120)
+            u = (r.json().get("data") or [{}])[0].get("url", "")
+            if not u:
+                log("   [AI静图] 没返回图(第" + str(k + 1) + "次), 15秒后重试")
+                time.sleep(15)
+                continue
+            ir = requests.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
+            if len(ir.content) < 5000:
+                time.sleep(10)
+                continue
+            Path(path).write_bytes(ir.content)
+            return path
+        except Exception:
+            time.sleep(15)
+    return None
 
 
 def download_image(url, path):
@@ -351,21 +357,26 @@ def cogvideo_gen(key, prompt, path):
     if not (key or "").strip():
         return None
     try:
-        r = requests.post(
-            "https://open.bigmodel.cn/api/paas/v4/videos/generations",
-            headers={"Authorization": "Bearer " + key},
-            json={"model": CV_MODEL,
-                  "prompt": prompt[:800],
-                  "quality": "speed",
-                  "with_audio": False,
-                  "size": "1080x1920",
-                  "fps": 30,
-                  "duration": 10},
-            timeout=60)
-        data = r.json()
-        task_id = data.get("id") or ""
+        task_id = ""
+        for k in range(3):
+            r = requests.post(
+                "https://open.bigmodel.cn/api/paas/v4/videos/generations",
+                headers={"Authorization": "Bearer " + key},
+                json={"model": CV_MODEL,
+                      "prompt": prompt[:800],
+                      "quality": "quality",
+                      "with_audio": False,
+                      "size": "1080x1920",
+                      "fps": 30,
+                      "duration": 10},
+                timeout=60)
+            data = r.json()
+            task_id = data.get("id") or ""
+            if task_id:
+                break
+            log("   [AI视频] 提交受限(第" + str(k + 1) + "次), 30秒后重试: " + r.text[:80])
+            time.sleep(30)
         if not task_id:
-            log("   [AI视频] 提交失败: " + r.text[:100])
             return None
         for _ in range(60):
             time.sleep(10)
@@ -395,16 +406,38 @@ def cogvideo_gen(key, prompt, path):
 
 
 def fallback_image(path):
-    """啥图都没有时的最后兜底: 深色渐变底图(不报错不中断)"""
-    from PIL import Image, ImageDraw
+    """啥图都没有时的最后兜底: 星空图(深蓝紫渐变+满天星+光晕), 保证不空屏"""
+    from PIL import Image, ImageDraw, ImageFilter
     img = Image.new("RGB", (W, H))
     d = ImageDraw.Draw(img)
-    top = (random.randint(8, 30), random.randint(8, 40), random.randint(30, 70))
-    bot = (random.randint(0, 15), random.randint(0, 20), random.randint(5, 30))
+    top = (random.randint(15, 35), random.randint(10, 30), random.randint(45, 80))
+    bot = (random.randint(2, 10), random.randint(2, 12), random.randint(18, 40))
     for y in range(H):
         k = y / float(H)
         d.line([(0, y), (W, y)],
                fill=tuple(int(a + (b - a) * k) for a, b in zip(top, bot)))
+    # 一团光晕当星云
+    glow = Image.new("RGB", (W, H), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gx, gy = random.randint(W // 4, 3 * W // 4), random.randint(H // 4, H // 2)
+    gr = random.randint(200, 380)
+    gc = (random.randint(40, 90), random.randint(30, 70), random.randint(90, 150))
+    gd.ellipse([gx - gr, gy - gr, gx + gr, gy + gr], fill=gc)
+    glow = glow.filter(ImageFilter.GaussianBlur(120))
+    img = Image.blend(img, Image.composite(glow, img, glow.convert("L")), 0.5)
+    d = ImageDraw.Draw(img)
+    # 满天星
+    for _ in range(240):
+        x, y = random.randint(0, W - 1), random.randint(0, H - 1)
+        s = random.choice([1, 1, 1, 2, 2, 3])
+        b = random.randint(140, 255)
+        d.ellipse([x, y, x + s, y + s], fill=(b, b, min(255, b + 15)))
+    # 一颗带十字光芒的亮星
+    bx, by = random.randint(W // 4, 3 * W // 4), random.randint(H // 5, H // 2)
+    d.ellipse([bx - 6, by - 6, bx + 6, by + 6], fill=(255, 255, 250))
+    d.line([bx - 40, by, bx + 40, by], fill=(220, 220, 255), width=2)
+    d.line([bx, by - 40, bx, by + 40], fill=(220, 220, 255), width=2)
+    img = img.filter(ImageFilter.GaussianBlur(0.6))
     img.save(str(path))
     return path
 
@@ -559,8 +592,9 @@ def build_video(stills, clips, total, day_dir):
     n = len(stills)
     each = max(3.0, total / float(n) + 0.6)
     each = min(each, 25.0)
+    punch = ",eq=contrast=1.09:saturation=1.22,vignette=angle=PI/5"
     vf2 = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
-           "crop=" + str(W) + ":" + str(H) + ",setsar=1")
+           "crop=" + str(W) + ":" + str(H) + punch + ",setsar=1")
     segs = []
     for i in range(n):
         seg = day_dir / ("seg_" + str(i).zfill(2) + ".mp4")
@@ -572,7 +606,7 @@ def build_video(stills, clips, total, day_dir):
                 args = [ff, "-y", "-loglevel", "error", "-stream_loop", "-1"]
                 args += ["-t", str(round(each, 2)), "-i", str(inp)]
             args += ["-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
-                     "-crf", "23", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)]
+                     "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS), str(seg)]
             subprocess.run(args, check=False)
             return seg.exists() and seg.stat().st_size > 10000
 
@@ -587,7 +621,7 @@ def build_video(stills, clips, total, day_dir):
                 "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
                 "s=" + str(W) + "x" + str(H) + ":fps=" + str(FPS))
         vf = ("scale=" + str(W) + ":" + str(H) + ":force_original_aspect_ratio=increase,"
-              "crop=" + str(W) + ":" + str(H) + "," + zoom + ",setsar=1")
+              "crop=" + str(W) + ":" + str(H) + "," + zoom + punch + ",setsar=1")
         if _enc(src, False, vf, ["-loop", "1"]):
             segs.append(seg)
             continue
@@ -654,7 +688,7 @@ def final_mix(base, narration, cues, day_dir, out_name):
     args = [ff, "-y", "-loglevel", "error", "-i", str(base), "-i", str(narration)]
     if vf:
         args += ["-vf", vf]
-    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
              "-c:a", "aac", "-b:a", "128k", "-shortest", str(out)]
     subprocess.run(args, check=True, cwd=str(day_dir))
     if not out.exists() or out.stat().st_size < 100000:
@@ -754,6 +788,9 @@ def run_video():
     (day_dir / ("猎奇_" + clean_name(vtitle) + "_解说稿.txt")).write_text(
         chr(10).join(doc), encoding="utf-8")
     (day_dir / "subs.srt").write_text(subs.read_text(encoding="utf-8"), encoding="utf-8")
+    n_clip = sum(1 for c in clips if c)
+    log("画面统计: AI动态镜头 " + str(n_clip) + "/" + str(N_SHOTS)
+        + ", 其余用静图/星空兜底(动态镜头越多效果越好, 少的话多半是智谱限流, 过会儿再跑) ")
     seen[seen_key(picked["link"])] = int(time.time())
     save_json(SEEN_PATH, seen)
     log("")
