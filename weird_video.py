@@ -967,7 +967,8 @@ def make_visuals(cfg, day_dir, shots, article_imgs, article_vids=None):
         clip = None
         src = ""
         # 最优先: 原文页里的真实现场事件视频(拆好的片段轮着用)
-        if event_clips:
+        # 和原文现场照片一隔一穿插, 画面变化更碎更像专业剪辑, 不像整段搬运
+        if event_clips and (i % 2 == 0 or not article_imgs):
             clip = event_clips[i % len(event_clips)]
             src = "实拍"
         # 其次: 原文里的现场照片(真实、跟事件对应, 后面Ken Burns运镜让它动起来)
