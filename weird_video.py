@@ -644,8 +644,13 @@ def shot_queries(cfg, shots):
         out = call_ai(cfg, [
             {"role": "system", "content":
                 "你是视频素材库搜索助手。把每个中文镜头描述变成2-5个"
-                "英文单词的实拍素材搜索词(用于Pexels视频库), "
+                "英文单词的实拍素材搜索词(用于Pixabay/Pexels视频库), "
                 "搜索词要描述真实世界里会有的实拍画面。"
+                "硬规则: 搜索词必须是场景/物件/环境/动作(如交易大厅屏幕、工厂流水线、"
+                "城市夜景、硬币特写、服务器机房、工地机械), 严禁出现人物类词"
+                "(reporter/journalist/interview/speech/politician/press conference/"
+                "anchor/man/woman/person/talking/speaker/crowd face等), "
+                "因为人物讲话镜头会被自动弃用。"
                 "只输出JSON, 不要多余文字。"},
             {"role": "user", "content":
                 "镜头列表:" + chr(10).join(
@@ -666,8 +671,63 @@ def shot_queries(cfg, shots):
         return []
 
 
-def pixabay_find(key, query, path):
-    """Pixabay免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 失败返回None"""
+def clip_person_heavy(cfg, path):
+    """用免费视觉模型glm-4v-flash看一眼片段中间帧: 画面主体是不是人物(讲话/采访/演讲/人脸特写); 是->True"""
+    import base64
+    key = str(cfg.get("ai_api_key") or "").strip()
+    if not key:
+        return False
+    frame = None
+    try:
+        import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        frame = Path(path).with_suffix(".frame.jpg")
+        dur = 0.0
+        try:
+            pr = subprocess.run([ff, "-hide_banner", "-i", str(path)],
+                                capture_output=True, text=True, timeout=60)
+            pat = "Duration: (" + BS + "d+):(" + BS + "d+):(" + BS + "d+)"
+            m = re.search(pat, pr.stderr or "")
+            if m:
+                dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        except Exception:
+            pass
+        ss = max(0.5, dur * 0.4)
+        subprocess.run([ff, "-y", "-loglevel", "error", "-ss", str(round(ss, 2)),
+                        "-i", str(path), "-frames:v", "1", str(frame)],
+                       capture_output=True, timeout=90)
+        if not frame.exists():
+            return False
+        b64 = base64.b64encode(frame.read_bytes()).decode()
+        r = requests.post(
+            str(cfg.get("ai_url") or "https://open.bigmodel.cn/api/paas/v4/chat/completions"),
+            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            json={"model": "glm-4v-flash", "max_tokens": 10,
+                  "messages": [{"role": "user", "content": [
+                      {"type": "image_url",
+                       "image_url": {"url": "data:image/jpeg;base64," + b64}},
+                      {"type": "text",
+                       "text": "这个视频画面主体是不是人物(讲话/采访/演讲/人脸特写)? 只回答两个字: 是 或 否"}]}]},
+            timeout=60)
+        txt = ""
+        try:
+            ch = (r.json().get("choices") or [{}])[0].get("message") or {}
+            txt = str(ch.get("content") or "").strip()
+        except Exception:
+            txt = ""
+        return ("否" not in txt) and ("是" in txt)
+    except Exception:
+        return False
+    finally:
+        if frame is not None:
+            try:
+                frame.unlink()
+            except Exception:
+                pass
+
+
+def pixabay_find(key, query, path, cfg=None):
+    """Pixabay免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 下载后用视觉模型筛掉人物讲话镜头; 失败返回None"""
     try:
         r = requests.get(
             "https://pixabay.com/api/videos/",
@@ -691,10 +751,17 @@ def pixabay_find(key, query, path):
                 if w >= 540 and h >= 900 and h > w and f.get("url"):
                     cands.append((w, f.get("url")))
         cands.sort(key=lambda x: -x[0])
-        for _, link in cands[:3]:
+        for _, link in cands[:5]:
             ir = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=180)
             if len(ir.content) > 200000:
                 Path(path).write_bytes(ir.content)
+                if cfg is not None and clip_person_heavy(cfg, path):
+                    log("   [实拍素材] 这条是人物讲话镜头, 自动换下一条(不要新闻人物脸)")
+                    try:
+                        Path(path).unlink()
+                    except Exception:
+                        pass
+                    continue
                 return path
         return None
     except Exception as e:
@@ -702,8 +769,8 @@ def pixabay_find(key, query, path):
         return None
 
 
-def pexels_find(key, query, path):
-    """Pexels免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 失败返回None"""
+def pexels_find(key, query, path, cfg=None):
+    """Pexels免费实拍视频库(可商用无水印): 搜竖屏实拍片段下载; 人物镜头自动跳过; 失败返回None"""
     try:
         r = requests.get(
             "https://api.pexels.com/videos/search",
@@ -725,10 +792,17 @@ def pexels_find(key, query, path):
                 if w >= 540 and h >= 900 and h > w:
                     cands.append((1 if f.get("quality") == "hd" else 0, w, f.get("link") or ""))
         cands.sort(key=lambda x: (-x[0], -x[1]))
-        for _, _, link in cands[:3]:
+        for _, _, link in cands[:5]:
             ir = requests.get(link, headers={"User-Agent": "Mozilla/5.0"}, timeout=120)
             if len(ir.content) > 200000:
                 Path(path).write_bytes(ir.content)
+                if cfg is not None and clip_person_heavy(cfg, path):
+                    log("   [实拍素材] 这条是人物讲话镜头, 自动换下一条")
+                    try:
+                        Path(path).unlink()
+                    except Exception:
+                        pass
+                    continue
                 return path
         return None
     except Exception as e:
@@ -748,11 +822,11 @@ def make_visuals(cfg, day_dir, shots, article_imgs):
         clip = None
         src = ""
         if pk and i < len(queries):
-            clip = pixabay_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
+            clip = pixabay_find(pk, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
             if clip:
                 src = "实拍"
         if not clip and pk2 and i < len(queries):
-            clip = pexels_find(pk2, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"))
+            clip = pexels_find(pk2, queries[i], day_dir / ("real_" + str(i).zfill(2) + ".mp4"), cfg)
             if clip:
                 src = "实拍"
         if not clip:
